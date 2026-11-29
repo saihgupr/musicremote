@@ -103,14 +103,14 @@ an alias for `queue`):
 
 - `queue album` inserts the whole album after the current track, in album
   order, with the playing track left out.
-- `queue album --rest` inserts only the tracks after the current one.
+- `queue album --rest` appends only the tracks after the current one, at the
+  end of the queue (mode `append`).
 - `queue album --next` is the default, same as the first.
 - `queue album --append` appends the whole album, playback untouched.
 - `queue album --from-start` replaces the queue, starting at track 1.
-- `queue artist` replaces the queue with every track by the album artist,
-  starting at the current track.
-- `queue artist --next` inserts the artist's other tracks after the current
+- `queue artist` inserts the album artist's other tracks after the current
   song.
+- `queue artist --next` is the default, same as the one above.
 - `queue artist --append` appends them instead.
 
 For albums, the playing track's store ID is looked up against Apple's public

@@ -70,8 +70,9 @@ musicremote album Samorost 3
 musicremote album "Best of Martin Denny's Exotica" --append
 musicremote artist "Rabih Abou-Khalil"
 musicremote song "Remembering Machghara"
-musicremote queue album                 # rest of the playing album, plays next
-musicremote queue album --append        # rest of the album, at the end
+musicremote queue album                 # the playing album, plays next
+musicremote queue album --rest          # only the tracks after this one, at the end
+musicremote queue album --append        # the playing album, at the end
 musicremote queue album --from-start    # replace the queue, from track 1
 musicremote queue artist                # this artist's other tracks, next
 musicremote queue artist --append       # at the end
@@ -132,7 +133,8 @@ Quotes are optional. All words after the subcommand form the query, so
 
 `queue album` queues the whole album in album order, leaving the playing song
 out so nothing is heard twice, and starts it when the current song ends.
-`--rest` is the narrower one: only the tracks after the current song.
+`--rest` is the narrower one: only the tracks after the current song, added
+at the end of the queue.
 `--append` puts the album at the end instead, and `--from-start` replaces the
 queue and starts at track 1.
 

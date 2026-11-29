@@ -660,10 +660,19 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
     // The "changed" pair marks the row for the next iCloud library sync;
     // without it the love stays local and can be overwritten by the cloud.
     // Dates in this database count seconds from 2001, as integers.
-    long long appleNow = (long long)[[NSDate date] timeIntervalSince1970] - 978307200LL;
-    [library setValues:@[on ? @2 : @0, @1, @(appleNow)]
-          forProperties:@[@"likedState", @"likedStateChanged", @"likedStateChangedDate"]
-  forItemPersistentIDs:@[pid]];
+    // iOS 15 takes the date as that integer. iOS 17 wants an NSDate and throws
+    // on a number before writing anything, so retry with one.
+    NSArray *properties = @[@"likedState", @"likedStateChanged", @"likedStateChangedDate"];
+    NSDate *now = [NSDate date];
+    long long appleNow = (long long)now.timeIntervalSince1970 - 978307200LL;
+    @try {
+        [library setValues:@[on ? @2 : @0, @1, @(appleNow)]
+              forProperties:properties forItemPersistentIDs:@[pid]];
+    } @catch (NSException *exception) {
+        NSLog(@"[MusicRemote] love: integer date refused (%@), retrying with NSDate", exception.reason);
+        [library setValues:@[on ? @2 : @0, @1, now]
+              forProperties:properties forItemPersistentIDs:@[pid]];
+    }
     NSMutableDictionary *data = [MRStatusDict() mutableCopy];
     data[@"loved"] = @(on);
     data[@"trackID"] = MRIDString(item, MPMediaItemPropertyPersistentID);

@@ -689,7 +689,14 @@ typedef struct {
 } schema_t;
 
 static schema_t sch;
-static char sql_songs[MAX_SQL], sql_songs_artist[MAX_SQL];
+/* sql_songs has no ORDER BY: resolve_song adds the --artist and --album
+ * clauses, then the tail. sql_song_artist is empty when the schema has no
+ * track artist to filter on. */
+static char sql_songs[MAX_SQL], sql_song_artist[MAX_SQL];
+#define SQL_SONG_ALBUM \
+	" AND i.album_pid IN (SELECT album_pid FROM album" \
+	"   WHERE album LIKE ?4 ESCAPE '\\')"
+#define SQL_SONG_TAIL " ORDER BY i.item_pid"
 static char sql_search[MAX_SQL], sql_try_songs[MAX_SQL];
 
 static const char SQL_ALBUMS[] =
@@ -738,10 +745,16 @@ static const char SQL_ALBUM_NAME[] =
 static const char SQL_ARTIST_NAME[] =
 	"SELECT album_artist FROM album_artist WHERE album_artist_pid = ?1";
 
-/* Song select without the ORDER BY tail, so the artist filter can be added. */
+/* Song select without the ORDER BY tail, so the artist filter can be added.
+ * The second column ranks matches: a track with a catalog ID (a real
+ * release) beats an uploaded demo or live copy of the same title, then the
+ * bigger album wins. */
 #define SONG_SELECT \
 	"SELECT i.item_pid," \
-	" (SELECT COUNT(*) FROM item x WHERE x.album_pid = i.album_pid" \
+	" (CASE WHEN EXISTS (SELECT 1 FROM item_store s WHERE s.item_pid = i.item_pid" \
+	"   AND coalesce(nullif(s.subscription_store_item_id,0), s.asset_store_item_id) > 0)" \
+	"  THEN 1000000 ELSE 0 END)" \
+	" + (SELECT COUNT(*) FROM item x WHERE x.album_pid = i.album_pid" \
 	"  AND x.media_type = 8)," \
 	" %s FROM item i%s" \
 	" WHERE i.media_type = 8" \
@@ -818,22 +831,19 @@ static void build_sql(void) {
 	                 " LEFT JOIN item_artist ia ON ia.item_artist_pid = i.item_artist_pid" :
 	                 sch.person_name ? " LEFT JOIN person p ON p.person_pid = i.item_artist_pid" : "";
 
-	snprintf(sql_songs, sizeof sql_songs, SONG_SELECT " ORDER BY i.item_pid",
-	         title, tj, title, title);
+	snprintf(sql_songs, sizeof sql_songs, SONG_SELECT, title, tj, title, title);
 	if (sch.item_artist || sch.person_name) {
 		const char *sub = sch.item_artist ?
 			"SELECT item_artist_pid FROM item_artist"
 			" WHERE item_artist LIKE ?3 ESCAPE '\\'" :
 			"SELECT person_pid FROM person WHERE name LIKE ?3 ESCAPE '\\'";
-		snprintf(sql_songs_artist, sizeof sql_songs_artist, SONG_SELECT
+		snprintf(sql_song_artist, sizeof sql_song_artist,
 		         "   AND (i.album_artist_pid IN"
 		         " (SELECT album_artist_pid FROM album_artist"
 		         "   WHERE album_artist LIKE ?3 ESCAPE '\\')"
-		         "  OR i.item_artist_pid IN (%s))"
-		         " ORDER BY i.item_pid",
-		         title, tj, title, title, sub);
+		         "  OR i.item_artist_pid IN (%s))", sub);
 	} else {
-		sql_songs_artist[0] = '\0';
+		sql_song_artist[0] = '\0';
 	}
 
 	snprintf(sql_search, sizeof sql_search,
@@ -1010,34 +1020,39 @@ static sqlite3_int64 resolve_named(sqlite3 *h, const char *what, const char *q,
 	return best->id;
 }
 
-static sqlite3_int64 resolve_song(sqlite3 *h, const char *q, const char *artist) {
-	char pat[MAX_QUERY * 2 + 4], apat[MAX_QUERY * 2 + 4];
+static sqlite3_int64 resolve_song(sqlite3 *h, const char *q, const char *artist,
+                                  const char *album) {
+	char pat[MAX_QUERY * 2 + 4], apat[MAX_QUERY * 2 + 4], lpat[MAX_QUERY * 2 + 4];
 	if (!*q) local_fail("song name is empty");
 	if (like_pattern(pat, sizeof pat, q) < 0)
 		local_fail("song name is too long (max %d bytes)", MAX_QUERY);
-	if (artist && !sql_songs_artist[0])
+	if (artist && !sql_song_artist[0])
 		local_fail("library database has no track artist column to filter on");
+	if (artist && like_pattern(apat, sizeof apat, artist) < 0)
+		local_fail("artist name is too long (max %d bytes)", MAX_QUERY);
+	if (album && like_pattern(lpat, sizeof lpat, album) < 0)
+		local_fail("album name is too long (max %d bytes)", MAX_QUERY);
+
+	char sql[MAX_SQL * 2];
+	snprintf(sql, sizeof sql, "%s%s%s" SQL_SONG_TAIL, sql_songs,
+	         artist ? sql_song_artist : "", album ? SQL_SONG_ALBUM : "");
 	cands_t c = {0};
-	sqlite3_stmt *st = prepare(h, artist ? sql_songs_artist : sql_songs);
+	sqlite3_stmt *st = prepare(h, sql);
 	sqlite3_bind_text(st, 1, q, -1, SQLITE_TRANSIENT);
 	sqlite3_bind_text(st, 2, pat, -1, SQLITE_TRANSIENT);
-	if (artist) {
-		if (like_pattern(apat, sizeof apat, artist) < 0)
-			local_fail("artist name is too long (max %d bytes)", MAX_QUERY);
-		sqlite3_bind_text(st, 3, apat, -1, SQLITE_TRANSIENT);
-	}
+	if (artist) sqlite3_bind_text(st, 3, apat, -1, SQLITE_TRANSIENT);
+	if (album) sqlite3_bind_text(st, 4, lpat, -1, SQLITE_TRANSIENT);
 	cands_read(h, st, &c);
 	sqlite3_finalize(st);
 
 	int hits = 0;
 	const cand_t *best = pick_match(&c, q, &hits);
 	if (!best) {
-		char hint[512] = "", msg[768];
+		char hint[512] = "", msg[768], by[MAX_QUERY + 16] = "", on[MAX_QUERY + 16] = "";
 		suggest(h, sql_try_songs, q, hint, sizeof hint);
-		if (artist)
-			snprintf(msg, sizeof msg, "no song matched \"%s\" by \"%s\"%s", q, artist, hint);
-		else
-			snprintf(msg, sizeof msg, "no song matched \"%s\"%s", q, hint);
+		if (artist) snprintf(by, sizeof by, " by \"%s\"", artist);
+		if (album) snprintf(on, sizeof on, " on \"%s\"", album);
+		snprintf(msg, sizeof msg, "no song matched \"%s\"%s%s%s", q, by, on, hint);
 		local_fail("%s", msg);
 	}
 	note_others(&c, best, q, "song", hits, 0);
@@ -1215,7 +1230,7 @@ static void usage(void) {
 	      "  status\n"
 	      "  play | pause | toggle | next | prev\n"
 	      "  album|artist <query> [--replace|--append|--next]\n"
-	      "  song <query> [--artist <name>] [--replace|--append|--next]\n"
+	      "  song <query> [--artist <name>] [--album <name>] [--replace|--append|--next]\n"
 	      "  queue album [--next | --rest | --append | --from-start]\n"
 	      "  queue artist [--next | --append]\n"
 	      "  transfer [target] [--to <target>] [--from <source>] [--overlap <sec>] [--play|--pause]\n"
@@ -2872,30 +2887,39 @@ int main(int argc, char **argv) {
 		req.action = a;
 	} else if (!strcmp(a, "album") || !strcmp(a, "artist") || !strcmp(a, "song")) {
 		/* Words without quotes join into one query, and flags may appear
-		 * before or after them. For song, words after --artist are the
-		 * artist name. rc flattens argv, so this is what makes
-		 * "rc music album Kind of Blue" work. */
-		char query[4096] = "", artist[4096] = "";
-		int in_artist = 0;
+		 * before or after them. For song, words after --artist or --album
+		 * are that name, up to the other one. rc flattens argv, so this is
+		 * what makes "rc music album Kind of Blue" work. */
+		char query[4096] = "", artist[4096] = "", album[4096] = "";
+		int in_artist = 0, in_album = 0;
+		char *dst = query;
+		size_t cap = sizeof query;
 		const char *mode = "replace";
 		for (int i = 1; i < ac; i++) {
 			const char *m = mode_flag(av[i]);
 			if (m) { mode = m; continue; }
 			if (!strcmp(a, "song") && !strcmp(av[i], "--artist")) {
+				if (in_artist) return usage_error("duplicate flag");
 				in_artist = 1;
+				dst = artist; cap = sizeof artist;
+				continue;
+			}
+			if (!strcmp(a, "song") && !strcmp(av[i], "--album")) {
+				if (in_album) return usage_error("duplicate flag");
+				in_album = 1;
+				dst = album; cap = sizeof album;
 				continue;
 			}
 			if (av[i][0] == '-' && av[i][1] == '-')
 				return usage_error(!strcmp(a, "song")
-				                   ? "expected --artist, --replace, --append or --next"
+				                   ? "expected --artist, --album, --replace, --append or --next"
 				                   : "expected --replace, --append or --next");
-			char *dst = in_artist ? artist : query;
-			size_t cap = in_artist ? sizeof artist : sizeof query;
 			if (query_add(dst, cap, av[i]) != 0)
 				return usage_error("query is too long");
 		}
 		if (!query[0]) return usage_error("this command needs a query");
 		if (in_artist && !artist[0]) return usage_error("--artist needs a name");
+		if (in_album && !album[0]) return usage_error("--album needs a name");
 
 		/* Resolve the name, read its store IDs in play order, and queue
 		 * those: queueByStore needs no library access in the tweak. Fall
@@ -2910,7 +2934,8 @@ int main(int argc, char **argv) {
 			pid = resolve_named(h, "artist", query, SQL_ARTISTS, SQL_TRY_ARTISTS);
 			store_sql = SQL_STORE_ARTIST;
 		} else {
-			pid = resolve_song(h, query, artist[0] ? artist : NULL);
+			pid = resolve_song(h, query, artist[0] ? artist : NULL,
+			                   album[0] ? album : NULL);
 			store_sql = SQL_STORE_SONG;
 		}
 		long long ids[MAX_STORE_IDS];

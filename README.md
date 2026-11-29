@@ -70,6 +70,8 @@ musicremote album Samorost 3
 musicremote album "Best of Martin Denny's Exotica" --append
 musicremote artist "Rabih Abou-Khalil"
 musicremote song "Remembering Machghara"
+musicremote song Fertilizer --artist Frank Ocean
+musicremote song Paranoid Android --album OK Computer
 musicremote queue album                 # rest of the playing album, plays next
 musicremote queue album --append        # rest of the album, at the end
 musicremote queue album --from-start    # replace the queue, from track 1
@@ -129,6 +131,11 @@ source device.
 
 Quotes are optional. All words after the subcommand form the query, so
 `album Kind of Blue` and `album "Kind of Blue"` are the same.
+
+When several songs share a title, `song` picks a released track over an
+uploaded copy (a demo or bootleg, for example), then the one from the bigger
+album. `--artist` and `--album` narrow the choice; both match part of a name,
+so `--album MD115` finds "MINIDISCS [HACKED] - MD115".
 
 `queue album` queues the whole album in album order, leaving the playing song
 out so nothing is heard twice, and starts it when the current song ends.

@@ -155,8 +155,8 @@
       "unit": "s",
       "domain": "com.saihgupr.musicremote.addon",
       "key": "overlap",
-      "default": 1,
-      "note": "Keep playing briefly on the sending device while the other device starts."
+      "default": 0,
+      "note": "Keep the sending device playing this much longer after the receiving one reports playing. 0 pauses as soon as it starts."
     },
     {
       "id": "sync",

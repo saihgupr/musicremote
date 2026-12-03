@@ -31,6 +31,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -50,6 +51,10 @@ extern char **environ;
 #define SUGGEST_MAX     5
 #define MAX_SQL         1536
 #define MAX_FILE_BYTES  (1 << 20)
+/* Handoff: how long to wait for the receiving device to report playing, and the
+ * timed fallback for Remote RC Client targets that cannot report state. */
+#define HANDOFF_WAIT_S  8.0
+#define RC_START_WAIT_S 2.0
 
 enum { RESP_NONE = 0, RESP_OK, RESP_ERR };
 
@@ -1225,6 +1230,7 @@ static void usage(void) {
 	      "  search <query> [--limit N]\n"
 	      "  library\n"
 	      "  state\n"
+	      "  wait [playing|paused|stopped] [--timeout <sec>]\n"
 	      "  count songs|albums|artists\n"
 	      "  love [on|off|toggle|status]\n"
 	      "  volume <0.0-1.0>\n"
@@ -1351,6 +1357,33 @@ static void read_now_playing(const char *data, now_playing_t *np) {
 	json_str(data, "storeID", np->store_id, sizeof np->store_id);
 }
 
+static double now_seconds(void) {
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
+}
+
+/* Poll the local player until it reports `want`. A handoff uses this so the
+ * other device is paused only once this one is actually playing, instead of
+ * after a fixed delay. Returns 0 when it reaches the state, 1 on timeout. */
+static int wait_for_state(const char *want, double timeout) {
+	double deadline = now_seconds() + timeout;
+	for (;;) {
+		request_t req = { "status", "{}" };
+		char *data = NULL;
+		if (exec_request(&req, 0, &data) == 0) {
+			now_playing_t np;
+			read_now_playing(data, &np);
+			free(data);
+			if (!strcmp(np.state[0] ? np.state : "unknown", want)) return 0;
+		} else {
+			free(data);
+		}
+		if (now_seconds() >= deadline) return 1;
+		usleep(150000);
+	}
+}
+
 /* Store ID of the item that is playing right now, or 0 when unknown. Used to
  * keep the playing track out of an album/artist queue so it is not heard twice. */
 static long long playing_store_id(void) {
@@ -1385,6 +1418,35 @@ static int cmd_state(int as_json) {
 	free(data);
 	if (as_json) printf("{\"state\":\"%s\"}\n", np.state[0] ? np.state : "unknown");
 	else printf("%s\n", np.state[0] ? np.state : "unknown");
+	return 0;
+}
+
+static int cmd_wait(int ac, char **av, int as_json) {
+	const char *want = "playing";
+	double timeout = HANDOFF_WAIT_S;
+	for (int i = 1; i < ac; i++) {
+		if (!strcmp(av[i], "--timeout")) {
+			if (++i >= ac) return usage_error("--timeout needs seconds");
+			char *end = NULL;
+			double v = strtod(av[i], &end);
+			if (end == av[i] || *end || !isfinite(v) || v <= 0.0 || v > 30.0)
+				return usage_error("--timeout must be between 0 and 30");
+			timeout = v;
+		} else if (!strcmp(av[i], "playing") || !strcmp(av[i], "paused") ||
+		           !strcmp(av[i], "stopped") || !strcmp(av[i], "interrupted") ||
+		           !strcmp(av[i], "seeking")) {
+			want = av[i];
+		} else {
+			return usage_error("wait takes a state and --timeout");
+		}
+	}
+	int ok = wait_for_state(want, timeout) == 0;
+	if (as_json) printf("{\"ok\":%s,\"state\":\"%s\"}\n", ok ? "true" : "false", want);
+	else if (ok) printf("%s\n", want);
+	if (!ok) {
+		fprintf(stderr, "timed out waiting for %s\n", want);
+		return 1;
+	}
 	return 0;
 }
 
@@ -1621,7 +1683,7 @@ static int cmd_current(int ac, char **av, int as_json) {
 
 #define RC_PLIST_PATH   "/var/mobile/Documents/rc_triggers.plist"
 #define ADDON_DOMAIN    "com.saihgupr.musicremote.addon"
-#define SSH_TIMEOUT_MS  12000
+#define SSH_TIMEOUT_MS  20000
 #define MAX_RC_TARGETS  64
 
 typedef enum { TGT_NONE = 0, TGT_SSH, TGT_RC } target_kind_t;
@@ -1770,7 +1832,7 @@ static int cf_to_cstr(CFTypeRef ref, char *out, size_t n) {
 
 static void read_addon_prefs(addon_prefs_t *prefs) {
 	memset(prefs, 0, sizeof *prefs);
-	prefs->overlap = 1.0;
+	prefs->overlap = 0.0;
 	prefs->sync = 0.0;
 	prefs->always_play = 0;
 
@@ -2825,8 +2887,15 @@ static int cmd_pull(int ac, char **av, int as_json) {
 	if (lrc != 0) return lrc;
 	free(resp);
 
-	if (was_playing) {
+	if (was_playing && target_play) {
+		/* This device is the receiving one: do not stop the source until it
+		 * is actually playing, however long Music took to start. */
+		if (wait_for_state("playing", HANDOFF_WAIT_S) != 0) {
+			fputs("warning: target did not report playing; pausing the source anyway\n", stderr);
+		}
 		if (overlap > 0.0) usleep((useconds_t)(overlap * 1000000.0));
+	}
+	if (was_playing) {
 		char *pout = NULL, *perr = NULL;
 		(void)run_ssh_command(&src, "musicremote pause", NULL, 0, &pout, &perr);
 		free(pout);
@@ -2908,9 +2977,19 @@ static int cmd_transfer(int ac, char **av, int as_json) {
 
 	if (dst.kind == TGT_SSH) {
 		char *rout = NULL, *rerr = NULL;
-		const char *rcmd = target_play
-			? "musicremote receive --json --play"
-			: "musicremote receive --json --pause";
+		/* One ssh round trip: apply the handoff, then have the target wait for
+		 * its own player to report playing before the source is paused. A wait
+		 * timeout must not turn a successful handoff into a failure. */
+		char rcmd[256];
+		if (!target_play) {
+			snprintf(rcmd, sizeof rcmd, "musicremote receive --json --pause");
+		} else if (was_playing) {
+			snprintf(rcmd, sizeof rcmd,
+			         "musicremote receive --json --play && { musicremote wait playing --timeout %.0f >/dev/null 2>&1 || true; }",
+			         HANDOFF_WAIT_S);
+		} else {
+			snprintf(rcmd, sizeof rcmd, "musicremote receive --json --play");
+		}
 		int ssh_rc = run_ssh_command(&dst, rcmd, payload, strlen(payload), &rout, &rerr);
 		free(payload);
 		if (ssh_rc != 0) {
@@ -2925,7 +3004,7 @@ static int cmd_transfer(int ac, char **av, int as_json) {
 		}
 		free(rout);
 		free(rerr);
-		if (was_playing && overlap > 0.0) {
+		if (was_playing && target_play && overlap > 0.0) {
 			usleep((useconds_t)(overlap * 1000000.0));
 		}
 	} else {
@@ -2938,9 +3017,11 @@ static int cmd_transfer(int ac, char **av, int as_json) {
 			free(herr);
 			local_fail("%s", msg);
 		}
-		/* /api/command returns immediately on accept; wait for the target to buffer and start. */
-		if (was_playing) {
-			double wait_s = overlap + 0.8;
+		/* /api/command returns on accept and a Remote RC Client cannot report
+		 * playback state, so this path has no better signal than a timed wait.
+		 * SSH targets wait for the player itself instead. */
+		if (was_playing && target_play) {
+			double wait_s = RC_START_WAIT_S + overlap;
 			if (wait_s > 0.0) usleep((useconds_t)(wait_s * 1000000.0));
 		}
 	}
@@ -2975,6 +3056,7 @@ int main(int argc, char **argv) {
 	}
 	if (!strcmp(av[0], "raw")) return cmd_raw(ac, av, as_json);
 	if (!strcmp(av[0], "state")) return cmd_state(as_json);
+	if (!strcmp(av[0], "wait")) return cmd_wait(ac, av, as_json);
 	if (!strcmp(av[0], "count")) return cmd_count(ac > 1 ? av[1] : "", as_json);
 	if (!strcmp(av[0], "love")) return cmd_love(ac, av, as_json);
 	if (!strcmp(av[0], "snapshot")) {

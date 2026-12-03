@@ -417,6 +417,7 @@ static BOOL MRStartRadioStation(NSString *stationID, long long numericID, BOOL s
 - (NSDictionary *)love:(NSDictionary *)args;
 - (NSDictionary *)snapshotAction;
 - (NSDictionary *)handoffAction:(NSDictionary *)args;
+- (NSDictionary *)seekAction:(NSDictionary *)args;
 - (NSDictionary *)finishQueue:(NSArray<MPMediaItem *> *)songs mode:(NSString *)mode
                       matched:(NSString *)matched others:(NSArray<NSString *> *)others;
 @end
@@ -571,6 +572,7 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
     if ([action isEqualToString:@"status"]) return MRStatusDict();
     if ([action isEqualToString:@"snapshot"]) return [self snapshotAction];
     if ([action isEqualToString:@"handoff"]) return [self handoffAction:args];
+    if ([action isEqualToString:@"seek"]) return [self seekAction:args];
     if ([action isEqualToString:@"play"]) { [player play]; return MRStatusDict(); }
     if ([action isEqualToString:@"pause"]) { [player pause]; return MRStatusDict(); }
     if ([action isEqualToString:@"next"]) { [player skipToNextItem]; return MRStatusDict(); }
@@ -1020,6 +1022,32 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
         if ((NSInteger)items.count >= limit) break;
     }
     return @{@"count": @(items.count), @"items": items};
+}
+
+// Jump the playing item to a position. The handoff uses this to line the
+// receiving device up with the sending one instead of leaving it behind.
+- (NSDictionary *)seekAction:(NSDictionary *)args {
+    MPMusicPlayerController *player = [MPMusicPlayerController systemMusicPlayer];
+    MPMediaItem *item = player.nowPlayingItem;
+    if (item == nil) MRFail(@"nothing is playing");
+    id rawPosition = args[@"position"];
+    if (![rawPosition respondsToSelector:@selector(doubleValue)]) {
+        MRFail(@"seek needs a numeric \"position\"");
+    }
+    double position = [rawPosition doubleValue];
+    if (!isfinite(position) || position < 0.0) MRFail(@"seek needs a non-negative position");
+    double duration = item.playbackDuration;
+    if (duration > 0.0 && position > duration) position = MAX(0.0, duration - 0.25);
+    player.currentPlaybackTime = position;
+    // Let the player apply it so the status in the response, and the caller's
+    // next sample, see the new position.
+    for (int i = 0; i < 10; i++) {
+        if (fabs(player.currentPlaybackTime - position) < 0.5) break;
+        usleep(30000);
+    }
+    NSMutableDictionary *data = [MRStatusDict() mutableCopy];
+    data[@"seeked"] = @(position);
+    return data;
 }
 
 - (NSDictionary *)volumeAction:(NSDictionary *)args {

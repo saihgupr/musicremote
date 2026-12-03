@@ -79,6 +79,7 @@ musicremote search "samorost" --limit 5
 musicremote library
 musicremote state                       # one word, for scripts and conditions
 musicremote wait playing                # block until the player is playing
+musicremote seek 90                     # jump to 1:30 in the playing song
 musicremote count songs                 # or albums, artists
 musicremote love                        # love the playing song
 musicremote love off                    # take it back
@@ -123,12 +124,13 @@ iOS device in RemoteCompanion's SSH Hosts or Remote RC Clients). Both pass the
 current track, queue (up to 600 items), playback position, shuffle/repeat modes,
 and play/pause state. When the source device is playing, it keeps playing until
 the receiving device reports that it is actually playing (up to 8 seconds), then
-pauses the source, so a cold Music launch does not cut the source off early.
-**Handoff Overlap** adds an optional extra hold after that (0 by default).
-**Sync Adjustment** shifts the position the receiving device starts at: a small
-positive value makes up for the time the handoff takes, so the song picks up
-exactly where the source left off. It applies when the transfer starts playback
-and can be overridden per call with `--sync <sec>` (from -5 to 5). Target devices
+measures both positions and seeks the target to where the source is before it
+pauses, so a slow Music launch does not leave the target behind. After the pause
+it closes any remaining gap. **Handoff Overlap** adds an optional extra hold
+after the target starts (0 by default). **Sync Adjustment** shifts the position
+the receiving device starts at before that alignment runs, so it is normally
+left at 0; it applies when the transfer starts playback and can be overridden
+per call with `--sync <sec>` (from -5 to 5). Target devices
 with only a Remote RC Client (no SSH Host) can't report playback state, so they
 keep a short timed wait instead. Such clients need their Web UI enabled and, if
 an API token is set, that token saved on the client; `pull` requires SSH access

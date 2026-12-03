@@ -45,6 +45,7 @@ CLI can ignore a stale response from an earlier call.
 | `search` | `query`, `limit` | tweak-side, sees only downloaded items |
 | `library` | none | tweak-side counts, sees only downloaded items |
 | `volume` | `value` | 0.0-1.0 |
+| `seek` | `position` | jump the playing item to this many seconds |
 | `love` | `on` | loved flag: `true` sets it, `false` clears it |
 
 `mode`: `replace` (default, queues and starts playing), `append` (queues

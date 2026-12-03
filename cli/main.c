@@ -1231,6 +1231,7 @@ static void usage(void) {
 	      "  library\n"
 	      "  state\n"
 	      "  wait [playing|paused|stopped] [--timeout <sec>]\n"
+	      "  seek <seconds>\n"
 	      "  count songs|albums|artists\n"
 	      "  love [on|off|toggle|status]\n"
 	      "  volume <0.0-1.0>\n"
@@ -1448,6 +1449,18 @@ static int cmd_wait(int ac, char **av, int as_json) {
 		return 1;
 	}
 	return 0;
+}
+
+static int cmd_seek(int ac, char **av, int as_json) {
+	if (ac < 2) return usage_error("seek needs a position in seconds");
+	char *end = NULL;
+	double position = strtod(av[1], &end);
+	if (end == av[1] || *end || !isfinite(position) || position < 0.0)
+		return usage_error("seek needs a position in seconds");
+	char args[64];
+	snprintf(args, sizeof args, "{\"position\":%.3f}", position);
+	request_t req = { "seek", args };
+	return run_request(&req, as_json);
 }
 
 static int cmd_count(const char *what, int as_json) {
@@ -2311,6 +2324,66 @@ static void trim_trailing_ws(char *s) {
 	while (n > 0 && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
 }
 
+/* ---------- handoff position calibration ---------- */
+
+typedef struct {
+	double elapsed;
+	char state[32];
+} playback_position_t;
+
+/* Read the local player's position. `sampled_at` gets the middle of the call,
+ * which is when the position was actually true. */
+static int read_local_position(playback_position_t *p, double *sampled_at) {
+	memset(p, 0, sizeof *p);
+	p->elapsed = -1.0;
+	double t0 = now_seconds();
+	request_t req = { "status", "{}" };
+	char *data = NULL;
+	if (exec_request(&req, 0, &data) != 0) {
+		free(data);
+		return 1;
+	}
+	json_num(data, "elapsed", &p->elapsed);
+	json_str(data, "state", p->state, sizeof p->state);
+	free(data);
+	if (sampled_at) *sampled_at = (t0 + now_seconds()) / 2.0;
+	return p->elapsed >= 0.0 ? 0 : 1;
+}
+
+/* Same, over SSH. A Remote RC Client has no status API, so callers skip it. */
+static int read_remote_position(const rc_target_t *t, playback_position_t *p, double *sampled_at) {
+	memset(p, 0, sizeof *p);
+	p->elapsed = -1.0;
+	double t0 = now_seconds();
+	char *out = NULL, *err = NULL;
+	int rc = run_ssh_command(t, "musicremote --json status", NULL, 0, &out, &err);
+	free(err);
+	if (rc == 0 && out) {
+		json_num(out, "elapsed", &p->elapsed);
+		json_str(out, "state", p->state, sizeof p->state);
+	}
+	free(out);
+	if (sampled_at) *sampled_at = (t0 + now_seconds()) / 2.0;
+	return (rc == 0 && p->elapsed >= 0.0) ? 0 : 1;
+}
+
+static void seek_local_to(double position) {
+	char args[64];
+	snprintf(args, sizeof args, "{\"position\":%.3f}", position);
+	request_t req = { "seek", args };
+	char *data = NULL;
+	if (exec_request(&req, 0, &data) == 0) free(data);
+}
+
+static void seek_remote_to(const rc_target_t *t, double position) {
+	char cmd[96];
+	snprintf(cmd, sizeof cmd, "musicremote seek %.3f", position);
+	char *out = NULL, *err = NULL;
+	(void)run_ssh_command(t, cmd, NULL, 0, &out, &err);
+	free(out);
+	free(err);
+}
+
 static int run_rc_http_receive(const rc_target_t *t, const char *snapshot_json,
                                int force_play, char **err_out) {
 	*err_out = NULL;
@@ -2787,8 +2860,17 @@ static char *inject_play_flag(const char *snap, int should_play) {
 	return d.buf;
 }
 
+typedef struct {
+	int valid;
+	double total;
+	double waited;
+	double behind;
+	double residual;
+} handoff_timing_t;
+
 static void print_transfer_result(const char *verb, const char *peer, const char *title,
-                                  const char *artist, int played, int paused_peer, int as_json) {
+                                  const char *artist, int played, int paused_peer, int as_json,
+                                  const handoff_timing_t *timing) {
 	if (as_json) {
 		dbuf d = {0};
 		dbuf_add(&d, "{\"ok\":true,\"target\":");
@@ -2797,8 +2879,13 @@ static void print_transfer_result(const char *verb, const char *peer, const char
 		dbuf_add_escaped(&d, title);
 		dbuf_add(&d, ",\"artist\":");
 		dbuf_add_escaped(&d, artist);
-		dbuf_addf(&d, ",\"played\":%s,\"pausedSource\":%s}",
+		dbuf_addf(&d, ",\"played\":%s,\"pausedSource\":%s",
 		          played ? "true" : "false", paused_peer ? "true" : "false");
+		if (timing && timing->valid) {
+			dbuf_addf(&d, ",\"timings\":{\"total\":%.2f,\"waited\":%.2f,\"behind\":%.2f,\"residual\":%.2f}",
+			          timing->total, timing->waited, timing->behind, timing->residual);
+		}
+		dbuf_add(&d, "}");
 		printf("%s\n", d.buf);
 		free(d.buf);
 		return;
@@ -2807,6 +2894,53 @@ static void print_transfer_result(const char *verb, const char *peer, const char
 	if (title && *title) printf(" — %s", title);
 	if (!played) printf(" (paused)");
 	putchar('\n');
+}
+
+/* Line the receiving side up with the sending side once it is playing. The
+ * source keeps running during the sample, so the remote position is compared
+ * against where the source was at the moment that sample was taken. Returns
+ * how far behind the target was, in seconds. */
+static double align_remote_target(const rc_target_t *dst) {
+	playback_position_t src, tgt;
+	double t_src = 0.0, t_tgt = 0.0;
+	if (read_local_position(&src, &t_src) != 0) return 0.0;
+	if (read_remote_position(dst, &tgt, &t_tgt) != 0) return 0.0;
+	double source_then = src.elapsed + (t_tgt - t_src);
+	double behind = source_then - tgt.elapsed;
+	if (fabs(behind) > 0.12) seek_remote_to(dst, source_then);
+	return behind;
+}
+
+/* After the source is paused its position is frozen. If the target ended up
+ * behind it, seek forward; a target that is already ahead keeps playing rather
+ * than being rewound. Returns the missing seconds (negative means ahead). */
+static double refine_remote_target(const rc_target_t *dst) {
+	playback_position_t src, tgt;
+	if (read_local_position(&src, NULL) != 0) return 0.0;
+	if (read_remote_position(dst, &tgt, NULL) != 0) return 0.0;
+	double missing = src.elapsed - tgt.elapsed;
+	if (missing > 0.12) seek_remote_to(dst, src.elapsed);
+	return missing;
+}
+
+static double align_local_target_from(const rc_target_t *source) {
+	playback_position_t src, tgt;
+	double t_src = 0.0, t_tgt = 0.0;
+	if (read_remote_position(source, &src, &t_src) != 0) return 0.0;
+	if (read_local_position(&tgt, &t_tgt) != 0) return 0.0;
+	double source_then = src.elapsed + (t_tgt - t_src);
+	double behind = source_then - tgt.elapsed;
+	if (fabs(behind) > 0.12) seek_local_to(source_then);
+	return behind;
+}
+
+static double refine_local_target_from(const rc_target_t *source) {
+	playback_position_t src, tgt;
+	if (read_remote_position(source, &src, NULL) != 0) return 0.0;
+	if (read_local_position(&tgt, NULL) != 0) return 0.0;
+	double missing = src.elapsed - tgt.elapsed;
+	if (missing > 0.12) seek_local_to(src.elapsed);
+	return missing;
 }
 
 static int cmd_pull(int ac, char **av, int as_json) {
@@ -2881,6 +3015,8 @@ static int cmd_pull(int ac, char **av, int as_json) {
 		}
 	}
 
+	double cmd_start = now_seconds();
+	handoff_timing_t timing = {0};
 	char *resp = NULL;
 	int lrc = apply_handoff_payload(snap, target_play, as_json, &resp);
 	free(snap);
@@ -2890,10 +3026,14 @@ static int cmd_pull(int ac, char **av, int as_json) {
 	if (was_playing && target_play) {
 		/* This device is the receiving one: do not stop the source until it
 		 * is actually playing, however long Music took to start. */
+		double wait_start = now_seconds();
 		if (wait_for_state("playing", HANDOFF_WAIT_S) != 0) {
 			fputs("warning: target did not report playing; pausing the source anyway\n", stderr);
 		}
+		timing.waited = now_seconds() - wait_start;
 		if (overlap > 0.0) usleep((useconds_t)(overlap * 1000000.0));
+		timing.behind = align_local_target_from(&src);
+		timing.valid = 1;
 	}
 	if (was_playing) {
 		char *pout = NULL, *perr = NULL;
@@ -2901,9 +3041,14 @@ static int cmd_pull(int ac, char **av, int as_json) {
 		free(pout);
 		free(perr);
 	}
+	if (timing.valid) {
+		/* The source is frozen now; close any gap the pause left behind. */
+		timing.residual = refine_local_target_from(&src);
+		timing.total = now_seconds() - cmd_start;
+	}
 
 	const char *label = title[0] ? title : station;
-	print_transfer_result("Pulled from", src.name, label, artist, target_play, was_playing, as_json);
+	print_transfer_result("Pulled from", src.name, label, artist, target_play, was_playing, as_json, &timing);
 	return 0;
 }
 
@@ -2963,6 +3108,8 @@ static int cmd_transfer(int ac, char **av, int as_json) {
 	int was_playing = !strcmp(state, "playing");
 	int target_play = force_play >= 0 ? force_play : (was_playing || prefs.always_play);
 
+	double cmd_start = now_seconds();
+	handoff_timing_t timing = {0};
 	char *payload = inject_play_flag(snap, target_play);
 	free(snap);
 	/* Applied here as well as in pull: the payload travels to the target, so
@@ -2990,7 +3137,9 @@ static int cmd_transfer(int ac, char **av, int as_json) {
 		} else {
 			snprintf(rcmd, sizeof rcmd, "musicremote receive --json --play");
 		}
+		double wait_start = now_seconds();
 		int ssh_rc = run_ssh_command(&dst, rcmd, payload, strlen(payload), &rout, &rerr);
+		timing.waited = now_seconds() - wait_start;
 		free(payload);
 		if (ssh_rc != 0) {
 			trim_trailing_ws(rerr);
@@ -3004,8 +3153,10 @@ static int cmd_transfer(int ac, char **av, int as_json) {
 		}
 		free(rout);
 		free(rerr);
-		if (was_playing && target_play && overlap > 0.0) {
-			usleep((useconds_t)(overlap * 1000000.0));
+		if (was_playing && target_play) {
+			if (overlap > 0.0) usleep((useconds_t)(overlap * 1000000.0));
+			timing.behind = align_remote_target(&dst);
+			timing.valid = 1;
 		}
 	} else {
 		char *herr = NULL;
@@ -3031,9 +3182,14 @@ static int cmd_transfer(int ac, char **av, int as_json) {
 		char *pdata = NULL;
 		if (exec_request(&preq, 0, &pdata) == 0) free(pdata);
 	}
+	if (timing.valid) {
+		/* The source is frozen now; close any gap the pause left behind. */
+		timing.residual = refine_remote_target(&dst);
+		timing.total = now_seconds() - cmd_start;
+	}
 
 	const char *label = title[0] ? title : station;
-	print_transfer_result("Sent to", dst.name, label, artist, target_play, was_playing, as_json);
+	print_transfer_result("Sent to", dst.name, label, artist, target_play, was_playing, as_json, &timing);
 	return 0;
 }
 
@@ -3057,6 +3213,7 @@ int main(int argc, char **argv) {
 	if (!strcmp(av[0], "raw")) return cmd_raw(ac, av, as_json);
 	if (!strcmp(av[0], "state")) return cmd_state(as_json);
 	if (!strcmp(av[0], "wait")) return cmd_wait(ac, av, as_json);
+	if (!strcmp(av[0], "seek")) return cmd_seek(ac, av, as_json);
 	if (!strcmp(av[0], "count")) return cmd_count(ac > 1 ? av[1] : "", as_json);
 	if (!strcmp(av[0], "love")) return cmd_love(ac, av, as_json);
 	if (!strcmp(av[0], "snapshot")) {

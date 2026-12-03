@@ -113,8 +113,8 @@ rc music pull
 
 It also exposes a player state condition (`Playing` / `Paused` / `Stopped`) for
 automations (`rc addons check addon:music:state`), and **Settings > Add-ons >
-MusicRemote** configures the transfer target, overlap delay, and paused
-behavior.
+MusicRemote** configures the transfer target, overlap delay, start sync, and
+paused behavior.
 
 `transfer` and `pull` use the **Transfer Target** configured in RemoteCompanion
 (Settings > Add-ons > MusicRemote, defaulting to `Auto` which selects the first
@@ -122,7 +122,11 @@ iOS device in RemoteCompanion's SSH Hosts or Remote RC Clients). Both pass the
 current track, queue (up to 600 items), playback position, shuffle/repeat modes,
 and play/pause state. When the source device is playing, it keeps playing briefly
 (1 second by default, configurable as **Handoff Overlap**) while the receiving
-device starts, then pauses the source for a seamless switch. Target devices with
+device starts, then pauses the source for a seamless switch. **Sync Adjustment**
+shifts the position the receiving device starts at: a small positive value makes
+up for the time the handoff takes, so the song picks up exactly where the source
+left off. It applies when the transfer starts playback and can be overridden per
+call with `--sync <sec>` (from -5 to 5). Target devices with
 only a Remote RC Client (no SSH Host) need their Web UI enabled and, if an API
 token is set, that token saved on the client; `pull` requires SSH access to the
 source device.

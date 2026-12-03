@@ -159,6 +159,19 @@
       "note": "Keep playing briefly on the sending device while the other device starts."
     },
     {
+      "id": "sync",
+      "title": "Sync Adjustment",
+      "type": "number",
+      "min": -5,
+      "max": 5,
+      "step": 0.1,
+      "unit": "s",
+      "domain": "com.saihgupr.musicremote.addon",
+      "key": "sync",
+      "default": 0,
+      "note": "Start this many seconds further in on the receiving device. A small positive value covers handoff latency, so it continues exactly where it left off."
+    },
+    {
       "id": "always_play",
       "title": "Always Play on Target",
       "type": "switch",

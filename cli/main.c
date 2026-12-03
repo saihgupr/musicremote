@@ -1218,8 +1218,8 @@ static void usage(void) {
 	      "  song <query> [--artist <name>] [--replace|--append|--next]\n"
 	      "  queue album [--next | --rest | --append | --from-start]\n"
 	      "  queue artist [--next | --append]\n"
-	      "  transfer [target] [--to <target>] [--from <source>] [--overlap <sec>] [--play|--pause]\n"
-	      "  pull [source] [--from <source>] [--overlap <sec>] [--play|--pause]\n"
+	      "  transfer [target] [--to <target>] [--from <source>] [--overlap <sec>] [--sync <sec>] [--play|--pause]\n"
+	      "  pull [source] [--from <source>] [--overlap <sec>] [--sync <sec>] [--play|--pause]\n"
 	      "  snapshot\n"
 	      "  receive [--b64 <payload> | --data <json>] [--play|--pause]\n"
 	      "  search <query> [--limit N]\n"
@@ -1643,6 +1643,7 @@ typedef struct {
 typedef struct {
 	char target[256];
 	double overlap;
+	double sync;
 	int always_play;
 } addon_prefs_t;
 
@@ -1770,6 +1771,7 @@ static int cf_to_cstr(CFTypeRef ref, char *out, size_t n) {
 static void read_addon_prefs(addon_prefs_t *prefs) {
 	memset(prefs, 0, sizeof *prefs);
 	prefs->overlap = 1.0;
+	prefs->sync = 0.0;
 	prefs->always_play = 0;
 
 	CFStringRef domain = CFSTR(ADDON_DOMAIN);
@@ -1800,6 +1802,27 @@ static void read_addon_prefs(addon_prefs_t *prefs) {
 					prefs->overlap = d;
 				}
 			}
+		}
+		CFRelease(v);
+	}
+	v = CFPreferencesCopyAppValue(CFSTR("sync"), domain);
+	if (v) {
+		double d = 0.0;
+		int have = 0;
+		if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+			have = CFNumberGetValue((CFNumberRef)v, kCFNumberDoubleType, &d) != 0;
+		} else if (CFGetTypeID(v) == CFStringGetTypeID()) {
+			char buf[64];
+			if (cf_to_cstr(v, buf, sizeof buf)) {
+				char *end = NULL;
+				d = strtod(buf, &end);
+				have = end != buf;
+			}
+		}
+		if (have && isfinite(d)) {
+			if (d < -5.0) d = -5.0;
+			if (d > 5.0) d = 5.0;
+			prefs->sync = d;
 		}
 		CFRelease(v);
 	}
@@ -2427,6 +2450,39 @@ static int resolve_local_track(sqlite3 *h, const char *title, const char *artist
 	return best_score >= 0;
 }
 
+/* A copy of a handoff snapshot whose "elapsed" is shifted by sync seconds, so
+ * the receiving device starts where the sending one actually is by the time it
+ * plays. Clamped to the track. NULL for a radio snapshot (no elapsed) or a bad
+ * value; callers then send the snapshot unchanged. */
+static char *json_adjust_elapsed(const char *snap, double sync_adjust) {
+	const char *value = json_value(snap, "elapsed");
+	if (!value) return NULL;
+	char *num_end = NULL;
+	double elapsed = strtod(value, &num_end);
+	if (num_end == value || !isfinite(elapsed)) return NULL;
+	const char *value_end = skip_value(value);
+	if (!value_end) return NULL;
+
+	double adjusted = elapsed + sync_adjust;
+	if (adjusted < 0.0) adjusted = 0.0;
+	double duration = 0.0;
+	if (json_num(snap, "duration", &duration) && isfinite(duration) && duration > 1.0) {
+		double latest = duration - 0.5;
+		if (adjusted > latest) adjusted = latest;
+	}
+
+	size_t prefix = (size_t)(value - snap);
+	size_t cap = prefix + strlen(value_end) + 64;
+	char *out = malloc(cap);
+	if (!out) oom();
+	int n = snprintf(out, cap, "%.*s%.3f%s", (int)prefix, snap, adjusted, value_end);
+	if (n < 0 || (size_t)n >= cap) {
+		free(out);
+		return NULL;
+	}
+	return out;
+}
+
 static int apply_handoff_payload(const char *snap, int force_play, int as_json, char **resp_out) {
 	*resp_out = NULL;
 	char state[32] = "", shuffle[32] = "off", repeat[32] = "none";
@@ -2696,6 +2752,7 @@ static int cmd_pull(int ac, char **av, int as_json) {
 	read_addon_prefs(&prefs);
 	char target_buf[256] = "";
 	double overlap = prefs.overlap;
+	double sync_adjust = prefs.sync;
 	int force_play = -1;
 
 	for (int i = 1; i < ac; i++) {
@@ -2709,6 +2766,13 @@ static int cmd_pull(int ac, char **av, int as_json) {
 			if (end == av[i] || *end || !isfinite(v) || v < 0.0 || v > 5.0)
 				return usage_error("--overlap must be between 0 and 5");
 			overlap = v;
+		} else if (!strcmp(av[i], "--sync")) {
+			if (++i >= ac) return usage_error("--sync needs seconds");
+			char *end = NULL;
+			double v = strtod(av[i], &end);
+			if (end == av[i] || *end || !isfinite(v) || v < -5.0 || v > 5.0)
+				return usage_error("--sync must be between -5 and 5");
+			sync_adjust = v;
 		} else if (!strcmp(av[i], "--play")) {
 			force_play = 1;
 		} else if (!strcmp(av[i], "--pause")) {
@@ -2745,6 +2809,16 @@ static int cmd_pull(int ac, char **av, int as_json) {
 	int was_playing = !strcmp(state, "playing");
 	int target_play = force_play >= 0 ? force_play : (was_playing || prefs.always_play);
 
+	/* Start the target ahead of the snapshot when it will play, so playback
+	 * lands where the source actually is by the time it is heard. */
+	if (target_play && fabs(sync_adjust) > 0.001) {
+		char *adjusted = json_adjust_elapsed(snap, sync_adjust);
+		if (adjusted) {
+			free(snap);
+			snap = adjusted;
+		}
+	}
+
 	char *resp = NULL;
 	int lrc = apply_handoff_payload(snap, target_play, as_json, &resp);
 	free(snap);
@@ -2769,6 +2843,7 @@ static int cmd_transfer(int ac, char **av, int as_json) {
 	read_addon_prefs(&prefs);
 	char target_buf[256] = "";
 	double overlap = prefs.overlap;
+	double sync_adjust = prefs.sync;
 	int force_play = -1;
 
 	for (int i = 1; i < ac; i++) {
@@ -2785,12 +2860,19 @@ static int cmd_transfer(int ac, char **av, int as_json) {
 			if (end == av[i] || *end || !isfinite(v) || v < 0.0 || v > 5.0)
 				return usage_error("--overlap must be between 0 and 5");
 			overlap = v;
+		} else if (!strcmp(av[i], "--sync")) {
+			if (++i >= ac) return usage_error("--sync needs seconds");
+			char *end = NULL;
+			double v = strtod(av[i], &end);
+			if (end == av[i] || *end || !isfinite(v) || v < -5.0 || v > 5.0)
+				return usage_error("--sync must be between -5 and 5");
+			sync_adjust = v;
 		} else if (!strcmp(av[i], "--play")) {
 			force_play = 1;
 		} else if (!strcmp(av[i], "--pause")) {
 			force_play = 0;
 		} else if (av[i][0] == '-' && av[i][1] == '-') {
-			return usage_error("expected --to, --from, --overlap, --play or --pause");
+			return usage_error("expected --to, --from, --overlap, --sync, --play or --pause");
 		} else if (query_add(target_buf, sizeof target_buf, av[i]) != 0) {
 			return usage_error("target name is too long");
 		}
@@ -2814,6 +2896,15 @@ static int cmd_transfer(int ac, char **av, int as_json) {
 
 	char *payload = inject_play_flag(snap, target_play);
 	free(snap);
+	/* Applied here as well as in pull: the payload travels to the target, so
+	 * the position has to be shifted before it is sent. */
+	if (target_play && fabs(sync_adjust) > 0.001) {
+		char *adjusted = json_adjust_elapsed(payload, sync_adjust);
+		if (adjusted) {
+			free(payload);
+			payload = adjusted;
+		}
+	}
 
 	if (dst.kind == TGT_SSH) {
 		char *rout = NULL, *rerr = NULL;

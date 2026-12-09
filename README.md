@@ -181,7 +181,7 @@ neither updates, SpringBoard does not have the dylib: respring.
 
 ## Contributing
 
-Contributions are welcome! Fork the repository, create a feature branch, and open a pull request.
+Contributions are welcome! Fork the repository, create a feature branch off `develop`, and open a pull request against `develop`. Please do not open pull requests against `main`: it only receives changes that have been tested on `develop` first, so PRs to `main` will be asked to retarget.
 
 ## Support & Feedback
 

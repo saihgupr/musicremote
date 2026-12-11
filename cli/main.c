@@ -702,7 +702,7 @@ static char sql_songs[MAX_SQL], sql_song_artist[MAX_SQL];
 	" AND i.album_pid IN (SELECT album_pid FROM album" \
 	"   WHERE album LIKE ?4 ESCAPE '\\')"
 #define SQL_SONG_TAIL " ORDER BY i.item_pid"
-static char sql_search[MAX_SQL], sql_try_songs[MAX_SQL];
+static char sql_search[MAX_SQL], sql_try_songs[MAX_SQL], sql_all_songs[MAX_SQL];
 
 static const char SQL_ALBUMS[] =
 	"SELECT album_pid,"
@@ -718,6 +718,19 @@ static const char SQL_ARTISTS[] =
 	" album_artist FROM album_artist"
 	" WHERE album_artist.album_artist = ?1 COLLATE NOCASE"
 	"    OR album_artist.album_artist LIKE ?2 ESCAPE '\\'";
+
+/* SQL_ALL_* are only scanned as a fallback when exact/LIKE finds nothing. */
+static const char SQL_ALL_ALBUMS[] =
+	"SELECT album_pid,"
+	" (SELECT COUNT(*) FROM item i WHERE i.album_pid = album.album_pid"
+	"  AND i.media_type = 8),"
+	" album FROM album WHERE album IS NOT NULL AND album != ''";
+
+static const char SQL_ALL_ARTISTS[] =
+	"SELECT album_artist_pid,"
+	" (SELECT COUNT(*) FROM item i WHERE i.album_artist_pid = album_artist.album_artist_pid"
+	"  AND i.media_type = 8),"
+	" album_artist FROM album_artist WHERE album_artist IS NOT NULL AND album_artist != ''";
 
 static const char SQL_TRY_ALBUMS[] =
 	"SELECT album FROM album WHERE album LIKE ?1 ESCAPE '\\' LIMIT 5";
@@ -866,6 +879,15 @@ static void build_sql(void) {
 	snprintf(sql_try_songs, sizeof sql_try_songs,
 	         "SELECT %s FROM item i%s WHERE i.media_type = 8"
 	         " AND %s LIKE ?1 ESCAPE '\\' LIMIT 5", title, tj, title);
+
+	snprintf(sql_all_songs, sizeof sql_all_songs,
+	         "SELECT i.item_pid,"
+	         " (CASE WHEN EXISTS (SELECT 1 FROM item_store s WHERE s.item_pid = i.item_pid"
+	         "   AND coalesce(nullif(s.subscription_store_item_id,0), s.asset_store_item_id) > 0)"
+	         "  THEN 1000000 ELSE 0 END)"
+	         " + (SELECT COUNT(*) FROM item x WHERE x.album_pid = i.album_pid"
+	         "  AND x.media_type = 8),"
+	         " %s FROM item i%s WHERE i.media_type = 8", title, tj);
 }
 
 static void ensure_schema(sqlite3 *h) {
@@ -950,6 +972,130 @@ static const cand_t *pick_match(const cands_t *c, const char *q, int *hits) {
 	return best;
 }
 
+/* Normalizes ASCII alphanumerics into space-separated lowercase words. */
+static void normalize_ascii(const char *src, char *dst, size_t dstsz) {
+	size_t j = 0;
+	int need_space = 0;
+	for (const unsigned char *p = (const unsigned char *)src; *p && j + 1 < dstsz; p++) {
+		if (isalnum(*p)) {
+			if (need_space && j > 0 && j + 2 < dstsz) dst[j++] = ' ';
+			dst[j++] = (char)tolower(*p);
+			need_space = 0;
+		} else if (j > 0) {
+			need_space = 1;
+		}
+	}
+	dst[j] = '\0';
+}
+
+/* Damerau-Levenshtein edit distance on short ASCII strings (up to 64 bytes). */
+static int edit_distance(const char *a, const char *b) {
+	size_t la = strlen(a), lb = strlen(b);
+	if (la == 0) return (int)lb;
+	if (lb == 0) return (int)la;
+	if (la > 64 || lb > 64) {
+		long diff = (long)la - (long)lb;
+		return (int)(diff < 0 ? -diff : diff) + 10;
+	}
+	int d[65][65];
+	for (size_t i = 0; i <= la; i++) d[i][0] = (int)i;
+	for (size_t j = 0; j <= lb; j++) d[0][j] = (int)j;
+	for (size_t i = 1; i <= la; i++) {
+		for (size_t j = 1; j <= lb; j++) {
+			int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+			int del = d[i - 1][j] + 1;
+			int ins = d[i][j - 1] + 1;
+			int sub = d[i - 1][j - 1] + cost;
+			int m = del < ins ? del : ins;
+			if (sub < m) m = sub;
+			if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
+				int tr = d[i - 2][j - 2] + cost;
+				if (tr < m) m = tr;
+			}
+			d[i][j] = m;
+		}
+	}
+	return d[la][lb];
+}
+
+static int split_words_buf(char *buf, char *words[], int max_words) {
+	int n = 0;
+	char *save = NULL;
+	for (char *w = strtok_r(buf, " ", &save); w && n < max_words; w = strtok_r(NULL, " ", &save))
+		words[n++] = w;
+	return n;
+}
+
+/* Scores a candidate against q: 100 exact, 90 prefix, 82 all-words, 75 substring,
+ * 65..74 fuzzy typo match, 0 no match. */
+static int match_score(const char *q, const char *cand) {
+	if (ieq(cand, q)) return 100;
+	char nq[256], nc[256];
+	normalize_ascii(q, nq, sizeof nq);
+	normalize_ascii(cand, nc, sizeof nc);
+	if (!nq[0] || !nc[0]) return 0;
+	if (!strcmp(nc, nq)) return 100;
+	size_t lq = strlen(nq), lc = strlen(nc);
+	if (lc >= lq && !strncmp(nc, nq, lq)) return 90;
+
+	char qbuf[256], cbuf[256];
+	snprintf(qbuf, sizeof qbuf, "%s", nq);
+	snprintf(cbuf, sizeof cbuf, "%s", nc);
+	char *qw[24], *cw[32];
+	int nqw = split_words_buf(qbuf, qw, 24);
+	int ncw = split_words_buf(cbuf, cw, 32);
+
+	int all_sub = nqw > 0;
+	for (int i = 0; i < nqw; i++) {
+		if (!strstr(nc, qw[i])) { all_sub = 0; break; }
+	}
+	if (all_sub) return 82;
+	if (icontains(cand, q) || strstr(nc, nq)) return 75;
+
+	/* Typo-tolerant fallback: full-string edit distance or per-word fuzzy match. */
+	size_t max_len = lq > lc ? lq : lc;
+	if (max_len >= 4 && max_len <= 64) {
+		int dist = edit_distance(nq, nc);
+		int allowed = max_len >= 7 ? 2 : 1;
+		if (dist <= allowed) {
+			int sc = 74 - dist * 2;
+			return sc >= 65 ? sc : 65;
+		}
+	}
+	if (nqw > 0 && ncw > 0) {
+		int total_dist = 0;
+		int matched_words = 0;
+		for (int i = 0; i < nqw; i++) {
+			size_t lw = strlen(qw[i]);
+			int best_wd = 99;
+			for (int j = 0; j < ncw; j++) {
+				size_t lcw = strlen(cw[j]);
+				if (!strcmp(qw[i], cw[j])) { best_wd = 0; break; }
+				if (lw >= 3 && lcw >= lw && !strncmp(cw[j], qw[i], lw)) {
+					if (best_wd > 1) best_wd = 1;
+					continue;
+				}
+				size_t mw = lw > lcw ? lw : lcw;
+				if (mw >= 4) {
+					int d = edit_distance(qw[i], cw[j]);
+					int allowed = mw >= 7 ? 2 : 1;
+					if (d <= allowed && d < best_wd) best_wd = d;
+				}
+			}
+			if (best_wd <= 2) {
+				matched_words++;
+				total_dist += best_wd;
+			}
+		}
+		if (matched_words == nqw) {
+			int base = (nqw == ncw) ? 74 : 71;
+			int sc = base - total_dist;
+			return sc >= 65 ? sc : 65;
+		}
+	}
+	return 0;
+}
+
 /* Notes ambiguous substring matches on stderr; stdout stays clean for --json. */
 static void note_others(const cands_t *c, const cand_t *best, const char *q,
                         const char *what, int hits, int show_count) {
@@ -1000,12 +1146,49 @@ static void suggest(sqlite3 *h, const char *sql, const char *q, char *out, size_
 	}
 }
 
-static sqlite3_int64 resolve_named(sqlite3 *h, const char *what, const char *q,
-                                   const char *sql, const char *sql_try) {
+/* Scans all rows from st and returns the best fuzzy match (score >= 65). */
+static int fuzzy_scan(sqlite3 *h, sqlite3_stmt *st, const char *q,
+                      cand_t *out, int *out_score) {
+	int best_score = 0;
+	cand_t best = {0};
+	int rc;
+	while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+		const unsigned char *t = sqlite3_column_text(st, 2);
+		if (!t || !*t) continue;
+		int sc = match_score(q, (const char *)t);
+		if (sc < 65) continue;
+		long long cnt = (long long)sqlite3_column_int64(st, 1);
+		if (sc > best_score || (sc == best_score && cnt > best.count)) {
+			best_score = sc;
+			best.id = sqlite3_column_int64(st, 0);
+			best.count = cnt;
+			snprintf(best.title, sizeof best.title, "%s", (const char *)t);
+		}
+	}
+	if (rc != SQLITE_DONE) local_fail("library query failed: %s", sqlite3_errmsg(h));
+	if (best_score >= 65) {
+		*out = best;
+		if (out_score) *out_score = best_score;
+		return 1;
+	}
+	if (out_score) *out_score = 0;
+	return 0;
+}
+
+static int resolve_named_try(sqlite3 *h, const char *what, const char *q,
+                             const char *sql, const char *sql_all,
+                             const char *sql_try, int fail_on_miss,
+                             sqlite3_int64 *out_pid, int *out_score,
+                             char *out_title, size_t out_title_sz) {
 	char pat[MAX_QUERY * 2 + 4];
-	if (!*q) local_fail("%s name is empty", what);
-	if (like_pattern(pat, sizeof pat, q) < 0)
-		local_fail("%s name is too long (max %d bytes)", what, MAX_QUERY);
+	if (!*q) {
+		if (fail_on_miss) local_fail("%s name is empty", what);
+		return 0;
+	}
+	if (like_pattern(pat, sizeof pat, q) < 0) {
+		if (fail_on_miss) local_fail("%s name is too long (max %d bytes)", what, MAX_QUERY);
+		return 0;
+	}
 	cands_t c = {0};
 	sqlite3_stmt *st = prepare(h, sql);
 	sqlite3_bind_text(st, 1, q, -1, SQLITE_TRANSIENT);
@@ -1015,28 +1198,71 @@ static sqlite3_int64 resolve_named(sqlite3 *h, const char *what, const char *q,
 
 	int hits = 0;
 	const cand_t *best = pick_match(&c, q, &hits);
-	if (!best) {
+	if (best) {
+		note_others(&c, best, q, what, hits, 1);
+		*out_pid = best->id;
+		if (out_score) *out_score = match_score(q, best->title);
+		if (out_title && out_title_sz) snprintf(out_title, out_title_sz, "%s", best->title);
+		return 1;
+	}
+
+	if (sql_all) {
+		cand_t fbest = {0};
+		int fscore = 0;
+		sqlite3_stmt *fst = prepare(h, sql_all);
+		int ok = fuzzy_scan(h, fst, q, &fbest, &fscore);
+		sqlite3_finalize(fst);
+		if (ok) {
+			*out_pid = fbest.id;
+			if (out_score) *out_score = fscore;
+			if (out_title && out_title_sz) snprintf(out_title, out_title_sz, "%s", fbest.title);
+			return 1;
+		}
+	}
+
+	if (fail_on_miss) {
 		char hint[512] = "", msg[768];
 		suggest(h, sql_try, q, hint, sizeof hint);
 		snprintf(msg, sizeof msg, "no %s matched \"%s\"%s", what, q, hint);
 		local_fail("%s", msg);
 	}
-	note_others(&c, best, q, what, hits, 1);
-	return best->id;
+	if (out_score) *out_score = 0;
+	return 0;
 }
 
-static sqlite3_int64 resolve_song(sqlite3 *h, const char *q, const char *artist,
-                                  const char *album) {
+static sqlite3_int64 resolve_named(sqlite3 *h, const char *what, const char *q,
+                                   const char *sql, const char *sql_all,
+                                   const char *sql_try) {
+	sqlite3_int64 pid = 0;
+	resolve_named_try(h, what, q, sql, sql_all, sql_try, 1, &pid, NULL, NULL, 0);
+	return pid;
+}
+
+static int resolve_song_try(sqlite3 *h, const char *q, const char *artist,
+                            const char *album, int fail_on_miss,
+                            sqlite3_int64 *out_pid, int *out_score,
+                            char *out_title, size_t out_title_sz) {
 	char pat[MAX_QUERY * 2 + 4], apat[MAX_QUERY * 2 + 4], lpat[MAX_QUERY * 2 + 4];
-	if (!*q) local_fail("song name is empty");
-	if (like_pattern(pat, sizeof pat, q) < 0)
-		local_fail("song name is too long (max %d bytes)", MAX_QUERY);
-	if (artist && !sql_song_artist[0])
-		local_fail("library database has no track artist column to filter on");
-	if (artist && like_pattern(apat, sizeof apat, artist) < 0)
-		local_fail("artist name is too long (max %d bytes)", MAX_QUERY);
-	if (album && like_pattern(lpat, sizeof lpat, album) < 0)
-		local_fail("album name is too long (max %d bytes)", MAX_QUERY);
+	if (!*q) {
+		if (fail_on_miss) local_fail("song name is empty");
+		return 0;
+	}
+	if (like_pattern(pat, sizeof pat, q) < 0) {
+		if (fail_on_miss) local_fail("song name is too long (max %d bytes)", MAX_QUERY);
+		return 0;
+	}
+	if (artist && !sql_song_artist[0]) {
+		if (fail_on_miss) local_fail("library database has no track artist column to filter on");
+		return 0;
+	}
+	if (artist && like_pattern(apat, sizeof apat, artist) < 0) {
+		if (fail_on_miss) local_fail("artist name is too long (max %d bytes)", MAX_QUERY);
+		return 0;
+	}
+	if (album && like_pattern(lpat, sizeof lpat, album) < 0) {
+		if (fail_on_miss) local_fail("album name is too long (max %d bytes)", MAX_QUERY);
+		return 0;
+	}
 
 	char sql[MAX_SQL * 2];
 	snprintf(sql, sizeof sql, "%s%s%s" SQL_SONG_TAIL, sql_songs,
@@ -1052,7 +1278,35 @@ static sqlite3_int64 resolve_song(sqlite3 *h, const char *q, const char *artist,
 
 	int hits = 0;
 	const cand_t *best = pick_match(&c, q, &hits);
-	if (!best) {
+	if (best) {
+		note_others(&c, best, q, "song", hits, 0);
+		*out_pid = best->id;
+		if (out_score) *out_score = match_score(q, best->title);
+		if (out_title && out_title_sz) snprintf(out_title, out_title_sz, "%s", best->title);
+		return 1;
+	}
+
+	/* Fuzzy fallback when LIKE found nothing (when unfiltered, or with same artist/album filters). */
+	char fsql[MAX_SQL * 2];
+	snprintf(fsql, sizeof fsql, "%s AND (?1 IS NULL OR 1=1) AND (?2 IS NULL OR 1=1)%s%s",
+	         sql_all_songs, artist ? sql_song_artist : "", album ? SQL_SONG_ALBUM : "");
+	cand_t fbest = {0};
+	int fscore = 0;
+	sqlite3_stmt *fst = prepare(h, fsql);
+	sqlite3_bind_null(fst, 1);
+	sqlite3_bind_null(fst, 2);
+	if (artist) sqlite3_bind_text(fst, 3, apat, -1, SQLITE_TRANSIENT);
+	if (album) sqlite3_bind_text(fst, 4, lpat, -1, SQLITE_TRANSIENT);
+	int ok = fuzzy_scan(h, fst, q, &fbest, &fscore);
+	sqlite3_finalize(fst);
+	if (ok) {
+		*out_pid = fbest.id;
+		if (out_score) *out_score = fscore;
+		if (out_title && out_title_sz) snprintf(out_title, out_title_sz, "%s", fbest.title);
+		return 1;
+	}
+
+	if (fail_on_miss) {
 		char hint[512] = "", msg[768], by[MAX_QUERY + 16] = "", on[MAX_QUERY + 16] = "";
 		suggest(h, sql_try_songs, q, hint, sizeof hint);
 		if (artist) snprintf(by, sizeof by, " by \"%s\"", artist);
@@ -1060,8 +1314,15 @@ static sqlite3_int64 resolve_song(sqlite3 *h, const char *q, const char *artist,
 		snprintf(msg, sizeof msg, "no song matched \"%s\"%s%s%s", q, by, on, hint);
 		local_fail("%s", msg);
 	}
-	note_others(&c, best, q, "song", hits, 0);
-	return best->id;
+	if (out_score) *out_score = 0;
+	return 0;
+}
+
+static sqlite3_int64 resolve_song(sqlite3 *h, const char *q, const char *artist,
+                                  const char *album) {
+	sqlite3_int64 pid = 0;
+	resolve_song_try(h, q, artist, album, 1, &pid, NULL, NULL, 0);
+	return pid;
 }
 
 /* Collects up to MAX_STORE_IDS usable store IDs in play order. Errors when the
@@ -1234,6 +1495,7 @@ static void usage(void) {
 	fputs("usage: musicremote [--json] <command> [args]\n"
 	      "  status\n"
 	      "  play | pause | toggle | next | prev\n"
+	      "  find <query> [--replace|--append|--next]\n"
 	      "  album|artist <query> [--replace|--append|--next]\n"
 	      "  song <query> [--artist <name>] [--album <name>] [--replace|--append|--next]\n"
 	      "  queue album [--next | --rest | --append | --from-start]\n"
@@ -3255,7 +3517,7 @@ int main(int argc, char **argv) {
 	    !strcmp(a, "toggle") || !strcmp(a, "next") || !strcmp(a, "prev")) {
 		if (ac != 1) return usage_error("this command takes no arguments");
 		req.action = a;
-	} else if (!strcmp(a, "album") || !strcmp(a, "artist") || !strcmp(a, "song")) {
+	} else if (!strcmp(a, "find") || !strcmp(a, "album") || !strcmp(a, "artist") || !strcmp(a, "song")) {
 		/* Words without quotes join into one query, and flags may appear
 		 * before or after them. For song, words after --artist or --album
 		 * are that name, up to the other one. rc flattens argv, so this is
@@ -3296,12 +3558,49 @@ int main(int argc, char **argv) {
 		 * back to the old persistent-ID path when nothing has a store ID. */
 		sqlite3 *h = open_db();
 		ensure_schema(h);
-		sqlite3_int64 pid;
+		sqlite3_int64 pid = 0;
+		const char *kind = a;
 		const char *store_sql = SQL_STORE_ALBUM;
-		if (!strcmp(a, "album"))
-			pid = resolve_named(h, "album", query, SQL_ALBUMS, SQL_TRY_ALBUMS);
-		else if (!strcmp(a, "artist")) {
-			pid = resolve_named(h, "artist", query, SQL_ARTISTS, SQL_TRY_ARTISTS);
+		if (!strcmp(a, "find")) {
+			sqlite3_int64 artist_pid = 0, album_pid = 0, song_pid = 0;
+			int artist_score = 0, album_score = 0, song_score = 0;
+			char artist_title[256] = "", album_title[256] = "", song_title[256] = "";
+			resolve_named_try(h, "artist", query, SQL_ARTISTS, SQL_ALL_ARTISTS, SQL_TRY_ARTISTS,
+			                  0, &artist_pid, &artist_score, artist_title, sizeof artist_title);
+			resolve_named_try(h, "album", query, SQL_ALBUMS, SQL_ALL_ALBUMS, SQL_TRY_ALBUMS,
+			                  0, &album_pid, &album_score, album_title, sizeof album_title);
+			resolve_song_try(h, query, NULL, NULL, 0, &song_pid, &song_score, song_title, sizeof song_title);
+
+			int best_score = 0;
+			if (artist_score > best_score) {
+				best_score = artist_score;
+				pid = artist_pid;
+				kind = "artist";
+				store_sql = SQL_STORE_ARTIST;
+			}
+			if (album_score > best_score) {
+				best_score = album_score;
+				pid = album_pid;
+				kind = "album";
+				store_sql = SQL_STORE_ALBUM;
+			}
+			if (song_score > best_score) {
+				best_score = song_score;
+				pid = song_pid;
+				kind = "song";
+				store_sql = SQL_STORE_SONG;
+			}
+			if (best_score == 0) {
+				char hint[512] = "";
+				suggest(h, SQL_TRY_ARTISTS, query, hint, sizeof hint);
+				if (!hint[0]) suggest(h, SQL_TRY_ALBUMS, query, hint, sizeof hint);
+				if (!hint[0]) suggest(h, sql_try_songs, query, hint, sizeof hint);
+				local_fail("no artist, album or song matched \"%s\"%s", query, hint);
+			}
+		} else if (!strcmp(a, "album")) {
+			pid = resolve_named(h, "album", query, SQL_ALBUMS, SQL_ALL_ALBUMS, SQL_TRY_ALBUMS);
+		} else if (!strcmp(a, "artist")) {
+			pid = resolve_named(h, "artist", query, SQL_ARTISTS, SQL_ALL_ARTISTS, SQL_TRY_ARTISTS);
 			store_sql = SQL_STORE_ARTIST;
 		} else {
 			pid = resolve_song(h, query, artist[0] ? artist : NULL,
@@ -3309,12 +3608,12 @@ int main(int argc, char **argv) {
 			store_sql = SQL_STORE_SONG;
 		}
 		long long ids[MAX_STORE_IDS];
-		int n = store_ids(h, store_sql, pid, ids, a);
+		int n = store_ids(h, store_sql, pid, ids, kind);
 		close_db(h);
 
 		/* An album name queues the catalogue's full running order, so tracks
 		 * that were never added to the library are included too. */
-		if (!strcmp(a, "album") && n > 0) {
+		if (!strcmp(kind, "album") && n > 0) {
 			long long full[MAX_STORE_IDS];
 			int full_n = catalog_album_ids(ids[0], full, MAX_STORE_IDS);
 			if (full_n > 0) {
@@ -3340,11 +3639,11 @@ int main(int argc, char **argv) {
 			owned_args = store_args(ids, n, mode, NULL);
 			req.args = owned_args;
 		} else {
-			fprintf(stderr, "note: no stream ids for this %s, using library path\n", a);
+			fprintf(stderr, "note: no stream ids for this %s, using library path\n", kind);
 			char pidbuf[24];
 			pid_string(pid, pidbuf, sizeof pidbuf);
 			req.action = "queueByID";
-			if (arg_str(&args, "property", a) != 0 ||
+			if (arg_str(&args, "property", kind) != 0 ||
 			    arg_str(&args, "id", pidbuf) != 0 ||
 			    arg_str(&args, "mode", mode) != 0)
 				return usage_error("argument contains control characters or is too long");

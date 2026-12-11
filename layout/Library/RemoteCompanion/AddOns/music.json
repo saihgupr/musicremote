@@ -85,6 +85,43 @@
       "banner": { "title": "Music", "icon": "heart.fill", "subtitle": "Love" }
     },
     {
+      "command": "name",
+      "name": "Play by Name",
+      "icon": "magnifyingglass",
+      "options": [
+        {
+          "id": "kind",
+          "title": "Kind",
+          "choices": [
+            { "word": "any", "label": "Anything", "value": "find" },
+            { "word": "artist", "label": "Artist", "value": "artist" },
+            { "word": "album", "label": "Album", "value": "album" },
+            { "word": "song", "label": "Song", "value": "song" }
+          ]
+        }
+      ],
+      "input": { "title": "Name", "placeholder": "Kind of Blue" },
+      "run": [
+        {
+          "exec": ["{jbroot}/usr/bin/musicremote", "find", "{input}"],
+          "as": "result",
+          "stopOnError": true,
+          "if": { "var": "kind", "unset": true }
+        },
+        {
+          "exec": ["{jbroot}/usr/bin/musicremote", "{kind}", "{input}"],
+          "as": "result",
+          "stopOnError": true
+        }
+      ],
+      "banner": {
+        "title": "Music",
+        "icon": "magnifyingglass",
+        "subtitle": "{result}",
+        "failed": "No Match"
+      }
+    },
+    {
       "command": "transfer",
       "name": "Transfer Playback",
       "icon": "arrow.up.right.circle.fill",

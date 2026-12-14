@@ -427,9 +427,12 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
     (void)center; (void)name; (void)object; (void)userInfo;
     MRBridge *bridge = (__bridge MRBridge *)observer;
     [bridge writeMarker:@"notified.txt"];
-    dispatch_async([bridge workQueue], ^{
-        [bridge processRequest];
-    });
+    // Claim synchronously on this callback thread: it runs promptly even while
+    // the device is locked, whereas either dispatch queue can sit unrun for
+    // tens of seconds then, long enough for the CLI to give up and delete the
+    // request file. processRequest claims here and hops to the work queue only
+    // for the player calls themselves.
+    [bridge processRequest];
 }
 
 @implementation MRBridge
@@ -442,6 +445,11 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
         // All player calls run here, never on Music.app's main thread: calling
         // the system player from the main thread deadlocks against the app.
         bridge.workQueue = dispatch_queue_create("com.saihgupr.musicremote.work", DISPATCH_QUEUE_SERIAL);
+        // A default-QoS queue can sit unrun for tens of seconds while the device
+        // is locked (measured: request callbacks processed 23 s late, after the
+        // CLI had already given up and deleted the request). User-initiated
+        // priority keeps the bridge responsive under the lock screen.
+        dispatch_set_target_queue(bridge.workQueue, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
     });
     return bridge;
 }
@@ -465,9 +473,7 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
     // The CLI posts before it launches us when Music.app was closed, so the
     // notification is already gone by now. Pick up any request left waiting.
     if ([[NSFileManager defaultManager] fileExistsAtPath:kMusicRemoteRequestPath]) {
-        dispatch_async([self workQueue], ^{
-            [self processRequest];
-        });
+        [self processRequest];
     }
 }
 
@@ -478,16 +484,27 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
     [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
-// Append-only breadcrumb trail for the request path.
+// Append-only breadcrumb trail for the request path. Appends instead of
+// read-rewrite-all: the claim runs on the main queue and dispatch on the work
+// queue, so whole-file rewrites raced and lost lines.
 - (void)trace:(NSString *)format, ... {
     va_list arguments;
     va_start(arguments, format);
     NSString *line = [[NSString alloc] initWithFormat:format arguments:arguments];
     va_end(arguments);
     NSString *path = [kMusicRemoteDirectory stringByAppendingPathComponent:@"trace.log"];
-    NSString *existing = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"";
-    NSString *text = [existing stringByAppendingFormat:@"%.1f %@\n", [NSDate date].timeIntervalSince1970, line];
-    [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSString *text = [NSString stringWithFormat:@"%.1f %@\n", [NSDate date].timeIntervalSince1970, line];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:path]) {
+        [text writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        return;
+    }
+    NSFileHandle *handle = [NSFileHandle fileHandleForUpdatingAtPath:path];
+    if (handle) {
+        [handle seekToEndOfFile];
+        [handle writeData:[text dataUsingEncoding:NSUTF8StringEncoding]];
+        [handle closeFile];
+    }
 }
 
 // Remove first so a re-arm cannot register the callback twice.
@@ -507,6 +524,9 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
     NSLog(@"[MusicRemote] re-armed after activation");
 }
 
+// Called synchronously from the Darwin callback (see MRRequestCallback):
+// claim and unlink the request file promptly, then hand the player work
+// to the work queue.
 - (void)processRequest {
     NSData *requestData = [NSData dataWithContentsOfFile:kMusicRemoteRequestPath];
     [self trace:@"process reqData=%lu", (unsigned long)requestData.length];
@@ -527,17 +547,31 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
     NSDictionary *args = [request[@"args"] isKindOfClass:[NSDictionary class]] ? request[@"args"] : @{};
     NSLog(@"[MusicRemote] request %@ action=%@", requestID, action);
 
-    NSDictionary *response = nil;
-    @try {
-        [self trace:@"dispatch %@", action];
-        NSDictionary *data = [self dispatchAction:action args:args];
-        [self trace:@"dispatch done %@", action];
-        response = @{@"id": requestID, @"ok": @YES, @"data": data ?: @{}};
-    } @catch (NSException *exception) {
-        [self trace:@"exception %@", exception.reason];
-        response = @{@"id": requestID, @"ok": @NO, @"error": exception.reason ?: @"unknown error"};
+    // The CLI leaves its request file behind when it times out (SpringBoard can
+    // be busy for tens of seconds); honour a late claim, but never a stale one.
+    NSNumber *ts = [request[@"ts"] isKindOfClass:[NSNumber class]] ? request[@"ts"] : nil;
+    if (ts) {
+        NSTimeInterval age = [[NSDate date] timeIntervalSince1970] - ts.doubleValue;
+        if (age > 120) {
+            [self trace:@"discard stale request age=%.0f action=%@", age, action];
+            [self sendResponse:@{@"id": requestID, @"ok": @NO, @"error": @"request expired"}];
+            return;
+        }
     }
-    [self sendResponse:response];
+
+    dispatch_async([self workQueue], ^{
+        NSDictionary *response = nil;
+        @try {
+            [self trace:@"dispatch %@", action];
+            NSDictionary *data = [self dispatchAction:action args:args];
+            [self trace:@"dispatch done %@", action];
+            response = @{@"id": requestID, @"ok": @YES, @"data": data ?: @{}};
+        } @catch (NSException *exception) {
+            [self trace:@"exception %@", exception.reason];
+            response = @{@"id": requestID, @"ok": @NO, @"error": exception.reason ?: @"unknown error"};
+        }
+        [self sendResponse:response];
+    });
 }
 
 - (void)sendResponse:(NSDictionary *)response {
@@ -1094,14 +1128,22 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
 
     NSString *mode = MRModeArgument(args);
     MPMusicPlayerController *player = [MPMusicPlayerController systemMusicPlayer];
+    [self trace:@"queueByStore player ready mode=%@ ids=%lu", mode, (unsigned long)ids.count];
     // Queueing is always in album order, whatever shuffle was before.
     player.shuffleMode = MPMusicShuffleModeOff;
     if ([mode isEqualToString:@"replace"]) {
         [player setQueueWithDescriptor:descriptor];
+        [self trace:@"queueByStore setQueue done"];
         [player prepareToPlayWithCompletionHandler:^(NSError *error) {
             if (error != nil) NSLog(@"[MusicRemote] prepare failed: %@", error.localizedDescription);
         }];
-        [player play];
+        // play can block for tens of seconds on a cold or backgrounded Music.app
+        // (measured 25 s), which would blow the caller's timeout long before the
+        // response. Issue it off-queue and answer with what we know.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [player play];
+        });
+        [self trace:@"queueByStore play dispatched"];
     } else if ([mode isEqualToString:@"append"]) {
         [player appendQueueDescriptor:descriptor];
     } else if ([mode isEqualToString:@"next"]) {
@@ -1114,10 +1156,9 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
     // own shuffle state, so the earlier assignment is not enough on its own.
     player.shuffleMode = MPMusicShuffleModeOff;
 
-    NSMutableDictionary *data = [MRStatusDict() mutableCopy];
-    data[@"mode"] = mode;
-    data[@"queued"] = @(ids.count);
-    return data;
+    // No MRStatusDict here: on a cold/backgrounded player its property reads can
+    // block for tens of seconds. The queue result is what the caller needs.
+    return @{@"mode": mode, @"queued": @(ids.count)};
 }
 
 // Queue by persistent ID. The player resolves the track list itself, so this
@@ -1146,7 +1187,10 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
         [player prepareToPlayWithCompletionHandler:^(NSError *error) {
             if (error != nil) NSLog(@"[MusicRemote] prepare failed: %@", error.localizedDescription);
         }];
-        [player play];
+        // See queueByStore: play can block long on a cold player; issue it off-queue.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [player play];
+        });
     } else if ([mode isEqualToString:@"append"]) {
         MPMusicPlayerMediaItemQueueDescriptor *descriptor =
             [[MPMusicPlayerMediaItemQueueDescriptor alloc] initWithQuery:query];
@@ -1155,12 +1199,8 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
         MRFail(@"unknown mode \"%@\"", mode);
     }
 
-    NSMutableDictionary *data = [MRStatusDict() mutableCopy];
-    data[@"mode"] = mode;
-    data[@"property"] = property;
-    data[@"id"] = rawID;
-    data[@"visible"] = @([query items].count);
-    return data;
+    // Light response, no MRStatusDict (see queueByStore).
+    return @{@"mode": mode, @"property": property, @"id": rawID, @"visible": @([query items].count)};
 }
 
 // Shared tail of every queue action. It queues, then reports the live state
@@ -1179,7 +1219,10 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
                 NSLog(@"[MusicRemote] prepare failed: %@", error.localizedDescription);
             }
         }];
-        [player play];
+        // See queueByStore: play can block long on a cold player; issue it off-queue.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [player play];
+        });
     } else if ([mode isEqualToString:@"append"]) {
         MPMusicPlayerMediaItemQueueDescriptor *descriptor =
             [[MPMusicPlayerMediaItemQueueDescriptor alloc] initWithItemCollection:collection];
@@ -1190,9 +1233,8 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
         MRFail(@"unknown mode \"%@\"", mode);
     }
 
-    NSMutableDictionary *data = [MRStatusDict() mutableCopy];
-    data[@"queued"] = @(songs.count);
-    data[@"mode"] = mode;
+    // Light response, no MRStatusDict (see queueByStore).
+    NSMutableDictionary *data = [@{@"queued": @(songs.count), @"mode": mode} mutableCopy];
     if (matched.length > 0) data[@"matched"] = matched;
     if (others.count > 0) data[@"others"] = others;
     return data;

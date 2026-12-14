@@ -1,10 +1,12 @@
 /*
  * musicremote sends one command to Music.app through the MusicRemote tweak:
  * write req.json {"id","action","args"} (tmp+fsync+rename), post the Darwin
- * notification com.saihgupr.musicremote.req, poll res.json every 50 ms for 3 s
+ * notification com.saihgupr.musicremote.req, poll res.json every 50 ms
  * for a response carrying our id. An exclusive flock serialises calls;
  * req.json is removed on exit, res.json is left for the next call to overwrite.
- * No answer after one retry (launching Music.app): exit 2.
+ * Retries grow (3 s, 3 s, 6 s, 6 s) because a cold Music.app launch can take
+ * well past 3 s; the total stays under RemoteCompanion's 20 s add-on exec
+ * timeout. No answer after the last retry: exit 2.
  *
  * Album, artist and song names are resolved in MediaLibrary.sqlitedb (opened
  * read-only) and queued as Apple Music catalog IDs through queueByStore, with
@@ -41,8 +43,10 @@ extern char **environ;
 #define NOTIFY_REQ      "com.saihgupr.musicremote.req"
 #define LOCK_WAIT_MS    2000
 #define POLL_MS         50
-#define ATTEMPT_MS      3000
-#define MAX_ATTEMPTS    4
+/* Per-attempt waits: warm answers land in the first attempt; a cold
+ * Music.app launch needs the longer later ones. Total 18 s. */
+static const int ATTEMPT_MS_LIST[] = { 3000, 3000, 6000, 6000 };
+#define MAX_ATTEMPTS ((int)(sizeof ATTEMPT_MS_LIST / sizeof ATTEMPT_MS_LIST[0]))
 #define DEFAULT_LIMIT   20
 #define SEARCH_MAX      50
 #define MAX_QUERY       400
@@ -1544,11 +1548,13 @@ static int exec_request(const request_t *req, int as_json, char **out) {
 	 * the old 8 KB stack buffer. Caller caps the list at MAX_STORE_IDS. */
 	char id[17];
 	snprintf(id, sizeof id, "%08X%08X", (unsigned)arc4random(), (unsigned)arc4random());
-	size_t blen = strlen(req->action) + strlen(req->args) + 64;
+	size_t blen = strlen(req->action) + strlen(req->args) + 96;
 	char *body = malloc(blen);
 	if (!body) oom();
-	int n = snprintf(body, blen, "{\"id\":\"%s\",\"action\":\"%s\",\"args\":%s}",
-	                 id, req->action, req->args);
+	/* "ts" lets the bridge discard this request if it only gets to it long
+	 * after we gave up waiting (see the no-answer path below). */
+	int n = snprintf(body, blen, "{\"id\":\"%s\",\"action\":\"%s\",\"args\":%s,\"ts\":%lld}",
+	                 id, req->action, req->args, (long long)time(NULL));
 	if (n < 0 || (size_t)n >= blen) {
 		fputs("request too large\n", stderr);
 		free(body);
@@ -1572,9 +1578,13 @@ static int exec_request(const request_t *req, int as_json, char **out) {
 			                                    note, NULL, NULL, true);
 			CFRelease(note);
 		}
-		r = poll_response(id, &data, &error, ATTEMPT_MS);
+		r = poll_response(id, &data, &error, ATTEMPT_MS_LIST[attempt]);
 	}
-	unlink(req_path);
+	if (r != RESP_NONE) unlink(req_path);
+	/* On no answer, leave req.json in place: SpringBoard can be unresponsive
+	 * for tens of seconds (locked device, unlock or app-launch transition),
+	 * and the bridge claims it when it frees up. It discards requests older
+	 * than two minutes, so a stale command never fires later. */
 
 	if (r == RESP_NONE) {
 		fputs("no answer from SpringBoard, the tweak is not loaded\n", stderr);

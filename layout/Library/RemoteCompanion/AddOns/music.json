@@ -216,6 +216,15 @@
       "key": "alwaysPlay",
       "default": false,
       "note": "Start playing on the receiving device even when transferring while paused."
+    },
+    {
+      "id": "auto_clear_queue",
+      "title": "Always Clear Queue",
+      "type": "switch",
+      "domain": "com.saihgupr.musicremote.addon",
+      "key": "autoClearQueue",
+      "default": false,
+      "note": "Skip the Keep/Clear queue prompt in Music and clear the previous queue automatically."
     }
   ]
 }

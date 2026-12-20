@@ -53,4 +53,5 @@ fi
 # shells, which search /usr/local/bin first, do not keep running a stale build.
 ssh "$HOST" "printf '%s\n' '$PASSWORD' | sudo -S -p '' rm -f /var/jb/usr/local/bin/musicremote; printf '%s\n' '$PASSWORD' | sudo -S -p '' killall -9 SpringBoard 2>/dev/null; true"
 sleep 7
+ssh "$HOST" "printf '%s\n' '$PASSWORD' | sudo -S -p '' killall -9 Music 2>/dev/null || true"
 echo "installed $DEB on $HOST (resprung)"

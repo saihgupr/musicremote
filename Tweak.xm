@@ -1242,6 +1242,144 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
 
 @end
 
+#import <objc/runtime.h>
+
+static NSString *const kMusicRemoteAddonDomain = @"com.saihgupr.musicremote.addon";
+static NSString *const kMusicRemoteAutoClearQueueKey = @"autoClearQueue";
+static const void *kMRClearHandlerKey = &kMRClearHandlerKey;
+
+static BOOL MRAutoClearQueueEnabled(void) {
+    NSArray<NSString *> *paths = @[
+        @"/var/jb/var/mobile/Library/Preferences/com.saihgupr.musicremote.addon.plist",
+        @"/var/mobile/Library/Preferences/com.saihgupr.musicremote.addon.plist",
+    ];
+    for (NSString *path in paths) {
+        NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (!prefs) continue;
+        id value = prefs[kMusicRemoteAutoClearQueueKey];
+        if ([value isKindOfClass:[NSNumber class]]) {
+            return [value boolValue];
+        }
+        return NO;
+    }
+
+    CFStringRef domain = (__bridge CFStringRef)kMusicRemoteAddonDomain;
+    CFStringRef key = (__bridge CFStringRef)kMusicRemoteAutoClearQueueKey;
+    CFPreferencesAppSynchronize(domain);
+    CFTypeRef value = CFPreferencesCopyAppValue(key, domain);
+    if (!value) return NO;
+    BOOL enabled = NO;
+    if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+        enabled = CFBooleanGetValue((CFBooleanRef)value);
+    } else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+        int raw = 0;
+        if (CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &raw)) {
+            enabled = (raw != 0);
+        }
+    }
+    CFRelease(value);
+    return enabled;
+}
+
+static NSBundle *MRMusicApplicationBundle(void) {
+    static NSBundle *bundle = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        bundle = [NSBundle bundleWithIdentifier:@"com.apple.MusicApplication"];
+        if (!bundle) {
+            NSString *path = [[NSBundle mainBundle].bundlePath
+                stringByAppendingPathComponent:@"Frameworks/MusicApplication.framework"];
+            bundle = [NSBundle bundleWithPath:path];
+        }
+    });
+    return bundle;
+}
+
+static UIAlertAction *MRClearQueueActionForAlert(UIAlertController *alert) {
+    if (![alert isKindOfClass:[UIAlertController class]]) return nil;
+    if (alert.message.length == 0) return nil;
+
+    NSBundle *bundle = MRMusicApplicationBundle();
+    if (!bundle) return nil;
+
+    NSString *promptKey = @"CLEAR_UP_NEXT_QUESTION";
+    NSString *clearKey = @"UP_NEXT_CLEAR_CONFIRM";
+    NSString *keepKey = @"UP_NEXT_KEEP_UP_NEXT";
+
+    NSString *prompt = [bundle localizedStringForKey:promptKey value:nil table:@"Music"];
+    NSString *clearTitle = [bundle localizedStringForKey:clearKey value:nil table:@"Music"];
+    NSString *keepTitle = [bundle localizedStringForKey:keepKey value:nil table:@"Music"];
+
+    if (prompt.length == 0 || [prompt isEqualToString:promptKey]) return nil;
+    if (clearTitle.length == 0 || [clearTitle isEqualToString:clearKey]) return nil;
+    if (keepTitle.length == 0 || [keepTitle isEqualToString:keepKey]) return nil;
+    if (![alert.message isEqualToString:prompt]) return nil;
+
+    UIAlertAction *clearAction = nil;
+    BOOL foundKeep = NO;
+    for (UIAlertAction *action in alert.actions) {
+        if ([action.title isEqualToString:clearTitle]) {
+            clearAction = action;
+        } else if ([action.title isEqualToString:keepTitle]) {
+            foundKeep = YES;
+        }
+    }
+    if (!foundKeep || !clearAction || !clearAction.enabled) return nil;
+    return clearAction;
+}
+
+%group MusicApp
+
+%hook UIAlertAction
+
++ (instancetype)actionWithTitle:(NSString *)title
+                          style:(UIAlertActionStyle)style
+                        handler:(void (^)(UIAlertAction *action))handler {
+    UIAlertAction *action = %orig;
+    if (action && handler && title.length > 0) {
+        NSBundle *bundle = MRMusicApplicationBundle();
+        NSString *clearKey = @"UP_NEXT_CLEAR_CONFIRM";
+        NSString *clearTitle = [bundle localizedStringForKey:clearKey value:nil table:@"Music"];
+        if (clearTitle.length > 0 && ![clearTitle isEqualToString:clearKey] &&
+            [title isEqualToString:clearTitle]) {
+            objc_setAssociatedObject(action, kMRClearHandlerKey, handler, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        }
+    }
+    return action;
+}
+
+%end
+
+%hook UIViewController
+
+- (void)presentViewController:(UIViewController *)viewControllerToPresent
+                     animated:(BOOL)flag
+                   completion:(void (^)(void))completion {
+    if (MRAutoClearQueueEnabled() && [viewControllerToPresent isKindOfClass:[UIAlertController class]]) {
+        UIAlertAction *clearAction = MRClearQueueActionForAlert((UIAlertController *)viewControllerToPresent);
+        void (^handler)(UIAlertAction *) = clearAction
+            ? objc_getAssociatedObject(clearAction, kMRClearHandlerKey)
+            : nil;
+        if (handler) {
+            if (completion) completion();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                handler(clearAction);
+            });
+            return;
+        }
+    }
+    %orig;
+}
+
+%end
+
+%end
+
 %ctor {
-    [[MRBridge sharedBridge] start];
+    NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
+    if ([bundleID caseInsensitiveCompare:@"com.apple.Music"] == NSOrderedSame) {
+        %init(MusicApp);
+    } else if ([bundleID caseInsensitiveCompare:@"com.apple.springboard"] == NSOrderedSame) {
+        [[MRBridge sharedBridge] start];
+    }
 }

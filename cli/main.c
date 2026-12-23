@@ -48,10 +48,15 @@ extern char **environ;
 static const int ATTEMPT_MS_LIST[] = { 3000, 3000, 6000, 6000 };
 #define MAX_ATTEMPTS ((int)(sizeof ATTEMPT_MS_LIST / sizeof ATTEMPT_MS_LIST[0]))
 #define DEFAULT_LIMIT   20
+#define DEFAULT_GENRE_LIMIT 30
 #define SEARCH_MAX      50
 #define MAX_QUERY       400
-#define MAX_CAND        64
 #define MAX_STORE_IDS   600
+#define MAX_RECENT_IDS  200
+#define MAX_RECENT_SUBS 6
+#define MAX_GENRE_NODES 1024
+#define GENRES_TTL_S    (7 * 86400)
+#define GENRES_URL      "https://itunes.apple.com/WebObjects/MZStoreServices.woa/ws/genres?id=34"
 #define SUGGEST_MAX     5
 #define MAX_SQL         1536
 #define MAX_FILE_BYTES  (1 << 20)
@@ -78,6 +83,12 @@ static char req_path[PATH_MAX];
 static char tmp_path[PATH_MAX];
 static char res_path[PATH_MAX];
 static char lock_path[PATH_MAX];
+static char genres_path[PATH_MAX];
+static char recent_path[PATH_MAX];
+static double g_cmd_start_s;
+
+static int find_bin(const char *name, char *out, size_t n);
+static double now_seconds(void);
 
 /* MUSICREMOTE_DIR and MUSICREMOTE_DB override the device paths for host
  * tests; on device the defaults above are used. */
@@ -88,6 +99,8 @@ static void init_paths(void) {
 	snprintf(tmp_path, sizeof tmp_path, "%s/req.json.tmp", dir_path);
 	snprintf(res_path, sizeof res_path, "%s/res.json", dir_path);
 	snprintf(lock_path, sizeof lock_path, "%s/lock", dir_path);
+	snprintf(genres_path, sizeof genres_path, "%s/genres.json", dir_path);
+	snprintf(recent_path, sizeof recent_path, "%s/recent_picks.json", dir_path);
 }
 
 /* ---------- request JSON ---------- */
@@ -416,15 +429,26 @@ static char *read_text_file(const char *path) {
 
 /* curl with a hard timeout; false on any failure. Spawned directly because a
  * rootless device has no /bin/sh for system(). */
-static int curl_get(const char *url, const char *out_path) {
-	char *argv[] = { (char *)CURL_PATH, (char *)"-fsS",
-	                 (char *)"--max-time", (char *)CATALOG_TIMEOUT,
+static int curl_get_timeout(const char *url, const char *out_path, const char *timeout_s) {
+	char curl_bin[PATH_MAX];
+	const char *env_curl = getenv("MUSICREMOTE_CURL");
+	if (env_curl && *env_curl) {
+		snprintf(curl_bin, sizeof curl_bin, "%s", env_curl);
+	} else if (!find_bin("curl", curl_bin, sizeof curl_bin)) {
+		snprintf(curl_bin, sizeof curl_bin, "%s", CURL_PATH);
+	}
+	char *argv[] = { curl_bin, (char *)"-fsS",
+	                 (char *)"--max-time", (char *)timeout_s,
 	                 (char *)"-o", (char *)out_path, (char *)url, NULL };
 	pid_t pid;
 	int status = 0;
-	if (posix_spawn(&pid, CURL_PATH, NULL, NULL, argv, environ) != 0) return 0;
+	if (posix_spawn(&pid, curl_bin, NULL, NULL, argv, environ) != 0) return 0;
 	if (waitpid(pid, &status, 0) < 0) return 0;
 	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int curl_get(const char *url, const char *out_path) {
+	return curl_get_timeout(url, out_path, CATALOG_TIMEOUT);
 }
 
 static long long catalog_collection_id(const char *json) {
@@ -689,12 +713,13 @@ typedef struct {
 } cand_t;
 
 typedef struct {
-	cand_t v[MAX_CAND];
-	int n;
+	cand_t *v;
+	int n, cap;
 } cands_t;
 
 typedef struct {
 	int item_title, extra_title, item_artist, person_name;
+	int genre_table, container_table, container_item_table, item_stats_table;
 } schema_t;
 
 static schema_t sch;
@@ -715,13 +740,12 @@ static const char SQL_ALBUMS[] =
 	" album FROM album"
 	" WHERE album.album = ?1 COLLATE NOCASE OR album.album LIKE ?2 ESCAPE '\\'";
 
-static const char SQL_ARTISTS[] =
-	"SELECT album_artist_pid,"
-	" (SELECT COUNT(*) FROM item i WHERE i.album_artist_pid = album_artist.album_artist_pid"
-	"  AND i.media_type = 8),"
-	" album_artist FROM album_artist"
-	" WHERE album_artist.album_artist = ?1 COLLATE NOCASE"
-	"    OR album_artist.album_artist LIKE ?2 ESCAPE '\\'";
+static char sql_artists[MAX_SQL], sql_all_artists[MAX_SQL], sql_store_artist_full[MAX_SQL];
+static const char SQL_TRY_ALBUMS[] =
+	"SELECT album FROM album WHERE album LIKE ?1 ESCAPE '\\' LIMIT 5";
+static const char SQL_TRY_ARTISTS[] =
+	"SELECT album_artist FROM album_artist"
+	" WHERE album_artist LIKE ?1 ESCAPE '\\' LIMIT 5";
 
 /* SQL_ALL_* are only scanned as a fallback when exact/LIKE finds nothing. */
 static const char SQL_ALL_ALBUMS[] =
@@ -730,17 +754,44 @@ static const char SQL_ALL_ALBUMS[] =
 	"  AND i.media_type = 8),"
 	" album FROM album WHERE album IS NOT NULL AND album != ''";
 
-static const char SQL_ALL_ARTISTS[] =
-	"SELECT album_artist_pid,"
-	" (SELECT COUNT(*) FROM item i WHERE i.album_artist_pid = album_artist.album_artist_pid"
+static const char SQL_GENRES[] =
+	"SELECT genre_id,"
+	" (SELECT COUNT(*) FROM item i WHERE i.genre_id = genre.genre_id"
 	"  AND i.media_type = 8),"
-	" album_artist FROM album_artist WHERE album_artist IS NOT NULL AND album_artist != ''";
+	" genre FROM genre"
+	" WHERE genre IS NOT NULL AND genre != ''"
+	"   AND (genre = ?1 COLLATE NOCASE OR genre LIKE ?2 ESCAPE '\\')";
 
-static const char SQL_TRY_ALBUMS[] =
-	"SELECT album FROM album WHERE album LIKE ?1 ESCAPE '\\' LIMIT 5";
-static const char SQL_TRY_ARTISTS[] =
-	"SELECT album_artist FROM album_artist"
-	" WHERE album_artist LIKE ?1 ESCAPE '\\' LIMIT 5";
+static const char SQL_ALL_GENRES[] =
+	"SELECT genre_id,"
+	" (SELECT COUNT(*) FROM item i WHERE i.genre_id = genre.genre_id"
+	"  AND i.media_type = 8),"
+	" genre FROM genre WHERE genre IS NOT NULL AND genre != ''";
+
+static const char SQL_PLAYLISTS[] =
+	"SELECT container_pid,"
+	" (SELECT COUNT(*) FROM container_item ci JOIN item i ON i.item_pid = ci.item_pid"
+	"  WHERE ci.container_pid = container.container_pid AND i.media_type = 8),"
+	" name FROM container"
+	" WHERE name IS NOT NULL AND name != ''"
+	"   AND (name = ?1 COLLATE NOCASE OR name LIKE ?2 ESCAPE '\\')"
+	" ORDER BY (CASE WHEN distinguished_kind >= 10000 THEN 1 ELSE 0 END), is_hidden ASC";
+
+static const char SQL_ALL_PLAYLISTS[] =
+	"SELECT container_pid,"
+	" (SELECT COUNT(*) FROM container_item ci JOIN item i ON i.item_pid = ci.item_pid"
+	"  WHERE ci.container_pid = container.container_pid AND i.media_type = 8),"
+	" name FROM container"
+	" WHERE name IS NOT NULL AND name != ''"
+	" ORDER BY (CASE WHEN distinguished_kind >= 10000 THEN 1 ELSE 0 END), is_hidden ASC";
+
+static const char SQL_STORE_PLAYLIST[] =
+	"SELECT coalesce(nullif(s.subscription_store_item_id,0), s.asset_store_item_id)"
+	" FROM container_item ci"
+	" JOIN item i ON i.item_pid = ci.item_pid"
+	" JOIN item_store s ON s.item_pid = i.item_pid"
+	" WHERE ci.container_pid = ?1 AND i.media_type = 8"
+	" ORDER BY ci.position, ci.container_item_pid";
 
 /* Apple Music catalog IDs behind a resolved pid, in play order. item_store is
  * 1:1 with item; subscription ids cover cloud items, asset ids local ones. */
@@ -843,6 +894,14 @@ static int has_column(sqlite3 *h, const char *table, const char *col) {
 	return found;
 }
 
+static int has_table(sqlite3 *h, const char *table) {
+	sqlite3_stmt *st = prepare(h, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1");
+	sqlite3_bind_text(st, 1, table, -1, SQLITE_STATIC);
+	int found = (sqlite3_step(st) == SQLITE_ROW);
+	sqlite3_finalize(st);
+	return found;
+}
+
 static void build_sql(void) {
 	const char *title = sch.item_title ? "i.title" : "e.title";
 	const char *tj = sch.item_title ? "" :
@@ -859,13 +918,58 @@ static void build_sql(void) {
 			"SELECT item_artist_pid FROM item_artist"
 			" WHERE item_artist LIKE ?3 ESCAPE '\\'" :
 			"SELECT person_pid FROM person WHERE name LIKE ?3 ESCAPE '\\'";
+		const char *sub_eq = sch.item_artist ?
+			"SELECT item_artist_pid FROM item_artist"
+			" WHERE item_artist = album_artist.album_artist COLLATE NOCASE" :
+			"SELECT person_pid FROM person WHERE name = album_artist.album_artist COLLATE NOCASE";
+		const char *sub_param = sch.item_artist ?
+			"SELECT item_artist_pid FROM item_artist"
+			" WHERE item_artist = (SELECT album_artist FROM album_artist WHERE album_artist_pid = ?1) COLLATE NOCASE" :
+			"SELECT person_pid FROM person"
+			" WHERE name = (SELECT album_artist FROM album_artist WHERE album_artist_pid = ?1) COLLATE NOCASE";
 		snprintf(sql_song_artist, sizeof sql_song_artist,
 		         "   AND (i.album_artist_pid IN"
 		         " (SELECT album_artist_pid FROM album_artist"
 		         "   WHERE album_artist LIKE ?3 ESCAPE '\\')"
 		         "  OR i.item_artist_pid IN (%s))", sub);
+		snprintf(sql_artists, sizeof sql_artists,
+		         "SELECT album_artist_pid,"
+		         " (SELECT COUNT(DISTINCT i.item_pid) FROM item i WHERE i.media_type = 8"
+		         "  AND (i.album_artist_pid = album_artist.album_artist_pid"
+		         "       OR i.item_artist_pid IN (%s))),"
+		         " album_artist FROM album_artist"
+		         " WHERE album_artist.album_artist = ?1 COLLATE NOCASE"
+		         "    OR album_artist.album_artist LIKE ?2 ESCAPE '\\'", sub_eq);
+		snprintf(sql_all_artists, sizeof sql_all_artists,
+		         "SELECT album_artist_pid,"
+		         " (SELECT COUNT(DISTINCT i.item_pid) FROM item i WHERE i.media_type = 8"
+		         "  AND (i.album_artist_pid = album_artist.album_artist_pid"
+		         "       OR i.item_artist_pid IN (%s))),"
+		         " album_artist FROM album_artist"
+		         " WHERE album_artist IS NOT NULL AND album_artist != ''", sub_eq);
+		snprintf(sql_store_artist_full, sizeof sql_store_artist_full,
+		         "SELECT coalesce(nullif(s.subscription_store_item_id,0), s.asset_store_item_id)"
+		         " FROM item i JOIN item_store s ON s.item_pid = i.item_pid"
+		         " WHERE i.media_type = 8"
+		         "   AND (i.album_artist_pid = ?1 OR i.item_artist_pid IN (%s))"
+		         " GROUP BY i.item_pid"
+		         " ORDER BY i.album_pid, i.disc_number, i.track_number", sub_param);
 	} else {
 		sql_song_artist[0] = '\0';
+		snprintf(sql_artists, sizeof sql_artists,
+		         "SELECT album_artist_pid,"
+		         " (SELECT COUNT(*) FROM item i WHERE i.album_artist_pid = album_artist.album_artist_pid"
+		         "  AND i.media_type = 8),"
+		         " album_artist FROM album_artist"
+		         " WHERE album_artist.album_artist = ?1 COLLATE NOCASE"
+		         "    OR album_artist.album_artist LIKE ?2 ESCAPE '\\'");
+		snprintf(sql_all_artists, sizeof sql_all_artists,
+		         "SELECT album_artist_pid,"
+		         " (SELECT COUNT(*) FROM item i WHERE i.album_artist_pid = album_artist.album_artist_pid"
+		         "  AND i.media_type = 8),"
+		         " album_artist FROM album_artist"
+		         " WHERE album_artist IS NOT NULL AND album_artist != ''");
+		snprintf(sql_store_artist_full, sizeof sql_store_artist_full, "%s", SQL_STORE_ARTIST);
 	}
 
 	snprintf(sql_search, sizeof sql_search,
@@ -901,6 +1005,10 @@ static void ensure_schema(sqlite3 *h) {
 	sch.extra_title = has_column(h, "item_extra", "title");
 	sch.item_artist = has_column(h, "item_artist", "item_artist");
 	sch.person_name = has_column(h, "person", "name");
+	sch.genre_table = has_table(h, "genre") && has_column(h, "item", "genre_id");
+	sch.container_table = has_table(h, "container");
+	sch.container_item_table = has_table(h, "container_item");
+	sch.item_stats_table = has_table(h, "item_stats");
 	if (!sch.item_title && !sch.extra_title)
 		local_fail("library database has no song title column");
 	build_sql();
@@ -935,10 +1043,23 @@ static int like_pattern(char *out, size_t n, const char *q) {
 	return 0;
 }
 
+static void cands_free(cands_t *c) {
+	free(c->v);
+	c->v = NULL;
+	c->n = 0;
+	c->cap = 0;
+}
+
 static void cands_add(cands_t *c, sqlite3_int64 id, long long count, const char *title) {
 	for (int i = 0; i < c->n; i++)
 		if (c->v[i].id == id) return;
-	if (c->n >= MAX_CAND) return;
+	if (c->n >= c->cap) {
+		int ncap = c->cap ? c->cap * 2 : 64;
+		cand_t *nv = realloc(c->v, (size_t)ncap * sizeof(*nv));
+		if (!nv) oom();
+		c->v = nv;
+		c->cap = ncap;
+	}
 	c->v[c->n].id = id;
 	c->v[c->n].count = count;
 	snprintf(c->v[c->n].title, sizeof c->v[c->n].title, "%s", title ? title : "");
@@ -958,20 +1079,21 @@ static void cands_read(sqlite3 *h, sqlite3_stmt *st, cands_t *c) {
 	if (rc != SQLITE_DONE) local_fail("library query failed: %s", sqlite3_errmsg(h));
 }
 
-/* Exact match wins; otherwise the substring match with the most items. */
+static int match_score(const char *q, const char *cand);
+
+/* Highest match_score wins; ties break by item count. */
 static const cand_t *pick_match(const cands_t *c, const char *q, int *hits) {
 	const cand_t *best = NULL;
+	int best_score = 0;
 	*hits = 0;
 	for (int i = 0; i < c->n; i++) {
-		if (!ieq(c->v[i].title, q)) continue;
-		*hits = 1;
-		if (!best || c->v[i].count > best->count) best = &c->v[i];
-	}
-	if (best) return best;
-	for (int i = 0; i < c->n; i++) {
-		if (!icontains(c->v[i].title, q)) continue;
+		int sc = match_score(q, c->v[i].title);
+		if (sc <= 0) continue;
 		(*hits)++;
-		if (!best || c->v[i].count > best->count) best = &c->v[i];
+		if (!best || sc > best_score || (sc == best_score && c->v[i].count > best->count)) {
+			best = &c->v[i];
+			best_score = sc;
+		}
 	}
 	return best;
 }
@@ -1053,7 +1175,11 @@ static int match_score(const char *q, const char *cand) {
 	for (int i = 0; i < nqw; i++) {
 		if (!strstr(nc, qw[i])) { all_sub = 0; break; }
 	}
-	if (all_sub) return 82;
+	if (all_sub) {
+		int ratio = lc > 0 ? (int)((lq * 12) / lc) : 0;
+		if (ratio > 12) ratio = 12;
+		return 75 + ratio;
+	}
 	if (icontains(cand, q) || strstr(nc, nq)) return 75;
 
 	/* Typo-tolerant fallback: full-string edit distance or per-word fuzzy match. */
@@ -1183,6 +1309,7 @@ static int resolve_named_try(sqlite3 *h, const char *what, const char *q,
                              const char *sql, const char *sql_all,
                              const char *sql_try, int fail_on_miss,
                              sqlite3_int64 *out_pid, int *out_score,
+                             long long *out_count,
                              char *out_title, size_t out_title_sz) {
 	char pat[MAX_QUERY * 2 + 4];
 	if (!*q) {
@@ -1203,12 +1330,15 @@ static int resolve_named_try(sqlite3 *h, const char *what, const char *q,
 	int hits = 0;
 	const cand_t *best = pick_match(&c, q, &hits);
 	if (best) {
-		note_others(&c, best, q, what, hits, 1);
+		if (fail_on_miss) note_others(&c, best, q, what, hits, 1);
 		*out_pid = best->id;
 		if (out_score) *out_score = match_score(q, best->title);
+		if (out_count) *out_count = best->count;
 		if (out_title && out_title_sz) snprintf(out_title, out_title_sz, "%s", best->title);
+		cands_free(&c);
 		return 1;
 	}
+	cands_free(&c);
 
 	if (sql_all) {
 		cand_t fbest = {0};
@@ -1219,32 +1349,29 @@ static int resolve_named_try(sqlite3 *h, const char *what, const char *q,
 		if (ok) {
 			*out_pid = fbest.id;
 			if (out_score) *out_score = fscore;
+			if (out_count) *out_count = fbest.count;
 			if (out_title && out_title_sz) snprintf(out_title, out_title_sz, "%s", fbest.title);
 			return 1;
 		}
 	}
 
-	if (fail_on_miss) {
+	if (fail_on_miss && sql_try) {
 		char hint[512] = "", msg[768];
 		suggest(h, sql_try, q, hint, sizeof hint);
 		snprintf(msg, sizeof msg, "no %s matched \"%s\"%s", what, q, hint);
 		local_fail("%s", msg);
+	} else if (fail_on_miss) {
+		local_fail("no %s matched \"%s\"", what, q);
 	}
 	if (out_score) *out_score = 0;
+	if (out_count) *out_count = 0;
 	return 0;
-}
-
-static sqlite3_int64 resolve_named(sqlite3 *h, const char *what, const char *q,
-                                   const char *sql, const char *sql_all,
-                                   const char *sql_try) {
-	sqlite3_int64 pid = 0;
-	resolve_named_try(h, what, q, sql, sql_all, sql_try, 1, &pid, NULL, NULL, 0);
-	return pid;
 }
 
 static int resolve_song_try(sqlite3 *h, const char *q, const char *artist,
                             const char *album, int fail_on_miss,
                             sqlite3_int64 *out_pid, int *out_score,
+                            long long *out_count,
                             char *out_title, size_t out_title_sz) {
 	char pat[MAX_QUERY * 2 + 4], apat[MAX_QUERY * 2 + 4], lpat[MAX_QUERY * 2 + 4];
 	if (!*q) {
@@ -1283,12 +1410,15 @@ static int resolve_song_try(sqlite3 *h, const char *q, const char *artist,
 	int hits = 0;
 	const cand_t *best = pick_match(&c, q, &hits);
 	if (best) {
-		note_others(&c, best, q, "song", hits, 0);
+		if (fail_on_miss) note_others(&c, best, q, "song", hits, 0);
 		*out_pid = best->id;
 		if (out_score) *out_score = match_score(q, best->title);
+		if (out_count) *out_count = 1;
 		if (out_title && out_title_sz) snprintf(out_title, out_title_sz, "%s", best->title);
+		cands_free(&c);
 		return 1;
 	}
+	cands_free(&c);
 
 	/* Fuzzy fallback when LIKE found nothing (when unfiltered, or with same artist/album filters). */
 	char fsql[MAX_SQL * 2];
@@ -1306,6 +1436,7 @@ static int resolve_song_try(sqlite3 *h, const char *q, const char *artist,
 	if (ok) {
 		*out_pid = fbest.id;
 		if (out_score) *out_score = fscore;
+		if (out_count) *out_count = 1;
 		if (out_title && out_title_sz) snprintf(out_title, out_title_sz, "%s", fbest.title);
 		return 1;
 	}
@@ -1319,14 +1450,8 @@ static int resolve_song_try(sqlite3 *h, const char *q, const char *artist,
 		local_fail("%s", msg);
 	}
 	if (out_score) *out_score = 0;
+	if (out_count) *out_count = 0;
 	return 0;
-}
-
-static sqlite3_int64 resolve_song(sqlite3 *h, const char *q, const char *artist,
-                                  const char *album) {
-	sqlite3_int64 pid = 0;
-	resolve_song_try(h, q, artist, album, 1, &pid, NULL, NULL, 0);
-	return pid;
 }
 
 /* Collects up to MAX_STORE_IDS usable store IDs in play order. Errors when the
@@ -1499,7 +1624,9 @@ static void usage(void) {
 	fputs("usage: musicremote [--json] <command> [args]\n"
 	      "  status\n"
 	      "  play | pause | toggle | next | prev\n"
-	      "  find <query> [--replace|--append|--next]\n"
+	      "  find <query> [--source catalog|mix|library] [--limit N] [--replace|--append|--next]\n"
+	      "  genre <query> [--source catalog|mix|library] [--limit N] [--replace|--append|--next]\n"
+	      "  playlist <query> [--shuffle] [--limit N] [--replace|--append|--next]\n"
 	      "  album|artist <query> [--replace|--append|--next]\n"
 	      "  song <query> [--artist <name>] [--album <name>] [--replace|--append|--next]\n"
 	      "  queue album [--next | --rest | --append | --from-start]\n"
@@ -1572,13 +1699,20 @@ static int exec_request(const request_t *req, int as_json, char **out) {
 	// Darwin notifications can be coalesced or missed, and the tweak ignores a
 	// request whose file it already consumed, so re-posting is safe.
 	for (int attempt = 0; attempt < MAX_ATTEMPTS && r == RESP_NONE; attempt++) {
+		int wait_ms = ATTEMPT_MS_LIST[attempt];
+		if (g_cmd_start_s > 0.0) {
+			double rem_ms = 18000.0 - (now_seconds() - g_cmd_start_s) * 1000.0;
+			if (attempt > 0 && rem_ms <= 0.0) break;
+			if (rem_ms < (double)wait_ms) wait_ms = rem_ms > 2500.0 ? (int)rem_ms : (attempt == 0 ? 2500 : (int)rem_ms);
+			if (wait_ms <= 0) break;
+		}
 		CFStringRef note = CFStringCreateWithCString(NULL, NOTIFY_REQ, kCFStringEncodingUTF8);
 		if (note) {
 			CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
 			                                    note, NULL, NULL, true);
 			CFRelease(note);
 		}
-		r = poll_response(id, &data, &error, ATTEMPT_MS_LIST[attempt]);
+		r = poll_response(id, &data, &error, wait_ms);
 	}
 	if (r != RESP_NONE) unlink(req_path);
 	/* On no answer, leave req.json in place: SpringBoard can be unresponsive
@@ -1886,8 +2020,9 @@ static int cmd_current(int ac, char **av, int as_json) {
 		? (np.album_id[0] ? parse_pid(np.album_id) : 0)
 		: parse_pid(np.album_artist_id);
 	sqlite3 *h = open_db();
+	ensure_schema(h);
 	long long ids[MAX_STORE_IDS];
-	int n = pid != 0 ? store_ids(h, is_album ? SQL_STORE_ALBUM : SQL_STORE_ARTIST, pid, ids, what) : 0;
+	int n = pid != 0 ? store_ids(h, is_album ? SQL_STORE_ALBUM : sql_store_artist_full, pid, ids, what) : 0;
 	char name[256] = "";
 	if (pid != 0)
 		lookup_name(h, is_album ? SQL_ALBUM_NAME : SQL_ARTIST_NAME, pid, name, sizeof name);
@@ -2007,6 +2142,7 @@ typedef struct {
 	double overlap;
 	double sync;
 	int always_play;
+	char genre_source[32];
 } addon_prefs_t;
 
 static const char *effective_home(void) {
@@ -2135,6 +2271,7 @@ static void read_addon_prefs(addon_prefs_t *prefs) {
 	prefs->overlap = 0.0;
 	prefs->sync = 0.0;
 	prefs->always_play = 0;
+	snprintf(prefs->genre_source, sizeof prefs->genre_source, "catalog");
 
 	CFStringRef domain = CFSTR(ADDON_DOMAIN);
 	CFPreferencesAppSynchronize(domain);
@@ -2142,6 +2279,15 @@ static void read_addon_prefs(addon_prefs_t *prefs) {
 	CFTypeRef v = CFPreferencesCopyAppValue(CFSTR("target"), domain);
 	if (v) {
 		cf_to_cstr(v, prefs->target, sizeof prefs->target);
+		CFRelease(v);
+	}
+	v = CFPreferencesCopyAppValue(CFSTR("genreSource"), domain);
+	if (v) {
+		char gs[32] = "";
+		if (cf_to_cstr(v, gs, sizeof gs) &&
+		    (!strcmp(gs, "catalog") || !strcmp(gs, "mix") || !strcmp(gs, "library"))) {
+			snprintf(prefs->genre_source, sizeof prefs->genre_source, "%s", gs);
+		}
 		CFRelease(v);
 	}
 	v = CFPreferencesCopyAppValue(CFSTR("overlap"), domain);
@@ -3480,7 +3626,902 @@ static int cmd_transfer(int ac, char **av, int as_json) {
 	return 0;
 }
 
+/* ---------- genre, playlist, freshness & discovery ---------- */
+
+typedef struct {
+	char id[24];
+	char name[96];
+	int parent_idx;
+	int depth;
+} genre_node_t;
+
+typedef struct {
+	long long ids[MAX_RECENT_IDS];
+	int n_ids;
+	char subs[MAX_RECENT_SUBS][24];
+	int n_subs;
+} recent_picks_t;
+
+typedef struct {
+	long long id;
+	char artist[128];
+	char title[128];
+	int play_count;
+	double date_played;
+	int skip_count;
+	int liked;
+	int is_owned;
+	int is_recent;
+} track_pick_t;
+
+typedef struct {
+	track_pick_t *v;
+	int n, cap;
+} track_pool_t;
+
+static void pool_free(track_pool_t *p) {
+	free(p->v);
+	p->v = NULL;
+	p->n = 0;
+	p->cap = 0;
+}
+
+static int pool_has_id(const track_pool_t *p, long long id) {
+	for (int i = 0; i < p->n; i++)
+		if (p->v[i].id == id) return 1;
+	return 0;
+}
+
+static void pool_add(track_pool_t *p, const track_pick_t *t) {
+	if (t->id <= 0 || pool_has_id(p, t->id)) return;
+	if (p->n >= p->cap) {
+		int ncap = p->cap ? p->cap * 2 : 64;
+		track_pick_t *nv = realloc(p->v, (size_t)ncap * sizeof(*nv));
+		if (!nv) oom();
+		p->v = nv;
+		p->cap = ncap;
+	}
+	p->v[p->n++] = *t;
+}
+
+static void shuffle_picks(track_pick_t *arr, int n) {
+	for (int i = n - 1; i > 0; i--) {
+		int j = (int)arc4random_uniform((uint32_t)(i + 1));
+		track_pick_t tmp = arr[i];
+		arr[i] = arr[j];
+		arr[j] = tmp;
+	}
+}
+
+static void shuffle_ids(long long *arr, int n) {
+	for (int i = n - 1; i > 0; i--) {
+		int j = (int)arc4random_uniform((uint32_t)(i + 1));
+		long long tmp = arr[i];
+		arr[i] = arr[j];
+		arr[j] = tmp;
+	}
+}
+
+static int cmp_ll(const void *a, const void *b) {
+	long long x = *(const long long *)a, y = *(const long long *)b;
+	return (x > y) - (x < y);
+}
+
+static int has_id_sorted(const long long *arr, int n, long long id) {
+	return n > 0 && bsearch(&id, arr, (size_t)n, sizeof(long long), cmp_ll) != NULL;
+}
+
+static int load_owned_store_ids(sqlite3 *h, long long **out) {
+	*out = NULL;
+	sqlite3_stmt *st = prepare(h,
+		"SELECT coalesce(nullif(s.subscription_store_item_id,0), s.asset_store_item_id)"
+		" FROM item i JOIN item_store s ON s.item_pid = i.item_pid"
+		" WHERE i.media_type = 8");
+	int n = 0, cap = 0, rc;
+	long long *arr = NULL;
+	while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+		long long id = (long long)sqlite3_column_int64(st, 0);
+		if (id <= 0) continue;
+		if (n >= cap) {
+			int ncap = cap ? cap * 2 : 256;
+			long long *na = realloc(arr, (size_t)ncap * sizeof(long long));
+			if (!na) oom();
+			arr = na;
+			cap = ncap;
+		}
+		arr[n++] = id;
+	}
+	sqlite3_finalize(st);
+	if (n > 1) qsort(arr, (size_t)n, sizeof(long long), cmp_ll);
+	*out = arr;
+	return n;
+}
+
+/* Iterate "key": value pairs inside a JSON object; *cursor starts after '{'. */
+static int json_obj_next(const char **cursor, char *key_out, size_t key_sz,
+                         const char **val_out) {
+	const char *p = skip_ws(*cursor);
+	if (*p == ',') p = skip_ws(p + 1);
+	if (*p != '"') return 0;
+	const char *ke = skip_string(p);
+	if (!ke) return 0;
+	json_copy_string(p, key_out, key_sz);
+	p = skip_ws(ke);
+	if (*p != ':') return 0;
+	p = skip_ws(p + 1);
+	const char *ve = skip_value(p);
+	if (!ve) return 0;
+	*val_out = p;
+	*cursor = ve;
+	return 1;
+}
+
+static void recent_load(recent_picks_t *r) {
+	memset(r, 0, sizeof *r);
+	char *body = read_text_file(recent_path);
+	if (!body) return;
+	const char *ids = json_value(body, "ids");
+	if (ids && *ids == '[') {
+		const char *p = ids + 1;
+		while (r->n_ids < MAX_RECENT_IDS) {
+			p = skip_ws(p);
+			if (*p == ',') { p++; continue; }
+			if (*p != '"') break;
+			char num[32] = "";
+			json_copy_string(p, num, sizeof num);
+			long long id = strtoll(num, NULL, 10);
+			if (id > 0) r->ids[r->n_ids++] = id;
+			const char *next = skip_string(p);
+			if (!next) break;
+			p = next;
+		}
+	}
+	const char *subs = json_value(body, "subgenres");
+	if (subs && *subs == '[') {
+		const char *p = subs + 1;
+		while (r->n_subs < MAX_RECENT_SUBS) {
+			p = skip_ws(p);
+			if (*p == ',') { p++; continue; }
+			if (*p != '"') break;
+			json_copy_string(p, r->subs[r->n_subs], sizeof r->subs[0]);
+			if (r->subs[r->n_subs][0]) r->n_subs++;
+			const char *next = skip_string(p);
+			if (!next) break;
+			p = next;
+		}
+	}
+	free(body);
+}
+
+static int recent_has_id(const recent_picks_t *r, long long id) {
+	for (int i = 0; i < r->n_ids; i++)
+		if (r->ids[i] == id) return 1;
+	return 0;
+}
+
+static int recent_has_sub(const recent_picks_t *r, const char *gid) {
+	for (int i = 0; i < r->n_subs; i++)
+		if (!strcmp(r->subs[i], gid)) return 1;
+	return 0;
+}
+
+static void recent_add_ids(recent_picks_t *r, const long long *new_ids, int n_new) {
+	long long merged[MAX_RECENT_IDS];
+	int m = 0;
+	for (int i = 0; i < n_new && m < MAX_RECENT_IDS; i++) {
+		if (new_ids[i] <= 0) continue;
+		int dup = 0;
+		for (int j = 0; j < m; j++) if (merged[j] == new_ids[i]) { dup = 1; break; }
+		if (!dup) merged[m++] = new_ids[i];
+	}
+	for (int i = 0; i < r->n_ids && m < MAX_RECENT_IDS; i++) {
+		int dup = 0;
+		for (int j = 0; j < m; j++) if (merged[j] == r->ids[i]) { dup = 1; break; }
+		if (!dup) merged[m++] = r->ids[i];
+	}
+	memcpy(r->ids, merged, (size_t)m * sizeof(long long));
+	r->n_ids = m;
+}
+
+static void recent_add_sub(recent_picks_t *r, const char *gid) {
+	if (!gid || !*gid) return;
+	char merged[MAX_RECENT_SUBS][24];
+	int m = 0;
+	snprintf(merged[m++], sizeof merged[0], "%s", gid);
+	for (int i = 0; i < r->n_subs && m < MAX_RECENT_SUBS; i++) {
+		if (!strcmp(r->subs[i], gid)) continue;
+		snprintf(merged[m++], sizeof merged[0], "%s", r->subs[i]);
+	}
+	memcpy(r->subs, merged, sizeof merged);
+	r->n_subs = m;
+}
+
+static void recent_save(const recent_picks_t *r) {
+	if (mkdir_p(dir_path) != 0) return;
+	dbuf d = {0};
+	dbuf_add(&d, "{\"ids\":[");
+	for (int i = 0; i < r->n_ids; i++)
+		dbuf_addf(&d, "%s\"%lld\"", i ? "," : "", r->ids[i]);
+	dbuf_add(&d, "],\"subgenres\":[");
+	for (int i = 0; i < r->n_subs; i++) {
+		if (i) dbuf_addc(&d, ',');
+		dbuf_add_escaped(&d, r->subs[i]);
+	}
+	dbuf_add(&d, "]}");
+	char tmp[PATH_MAX];
+	snprintf(tmp, sizeof tmp, "%s.tmp", recent_path);
+	write_atomic(recent_path, tmp, d.buf, d.len);
+	free(d.buf);
+}
+
+static int is_holiday_query(const char *q) {
+	return icontains(q, "holiday") || icontains(q, "christmas") ||
+	       icontains(q, "xmas") || icontains(q, "seasonal") ||
+	       icontains(q, "carol") || icontains(q, "hanukkah") ||
+	       icontains(q, "kwanzaa") || icontains(q, "noel");
+}
+
+static int is_holiday_text(const char *s) {
+	return icontains(s, "holiday") || icontains(s, "christmas") ||
+	       icontains(s, "xmas") || icontains(s, "jingle bell") ||
+	       icontains(s, "santa claus") || icontains(s, "silent night");
+}
+
+static void parse_genre_map(const char *obj, genre_node_t *nodes, int *n_nodes,
+                            int parent_idx, int depth) {
+	if (!obj || *obj != '{' || depth > 8) return;
+	const char *cur = obj + 1;
+	char key[32];
+	const char *val = NULL;
+	while (json_obj_next(&cur, key, sizeof key, &val)) {
+		if (*n_nodes >= MAX_GENRE_NODES) return;
+		if (*val != '{') continue;
+		genre_node_t *gn = &nodes[*n_nodes];
+		memset(gn, 0, sizeof *gn);
+		gn->parent_idx = parent_idx;
+		gn->depth = depth;
+		if (!json_str(val, "id", gn->id, sizeof gn->id) || !gn->id[0])
+			snprintf(gn->id, sizeof gn->id, "%s", key);
+		if (!json_str(val, "name", gn->name, sizeof gn->name) || !gn->name[0]) continue;
+		int my_idx = (*n_nodes)++;
+		const char *subs = json_value(val, "subgenres");
+		if (subs && *subs == '{')
+			parse_genre_map(subs, nodes, n_nodes, my_idx, depth + 1);
+	}
+}
+
+static int genre_tree_parse_file(const char *path, genre_node_t *nodes, int max_nodes) {
+	(void)max_nodes;
+	char *body = read_text_file(path);
+	if (!body) return 0;
+	int n = 0;
+	if (*skip_ws(body) == '{')
+		parse_genre_map(body, nodes, &n, -1, 0);
+	free(body);
+	return n;
+}
+
+static int genre_tree_load(genre_node_t *nodes, int max_nodes, int allow_fetch,
+                           int *did_fetch) {
+	if (did_fetch) *did_fetch = 0;
+	struct stat st;
+	int have_file = (stat(genres_path, &st) == 0 && st.st_size > 0);
+	int fresh = have_file && ((long long)time(NULL) - (long long)st.st_mtime < GENRES_TTL_S);
+
+	if (allow_fetch && !fresh) {
+		if (mkdir_p(dir_path) == 0) {
+			char tmp[PATH_MAX];
+			snprintf(tmp, sizeof tmp, "%s.tmp", genres_path);
+			unlink(tmp);
+			if (curl_get_timeout(GENRES_URL, tmp, "4")) {
+				int check_n = genre_tree_parse_file(tmp, nodes, max_nodes);
+				if (check_n >= 10) {
+					if (rename(tmp, genres_path) == 0) {
+						if (did_fetch) *did_fetch = 1;
+						return check_n;
+					}
+				}
+			}
+			unlink(tmp);
+		}
+	}
+	if (have_file) return genre_tree_parse_file(genres_path, nodes, max_nodes);
+	return 0;
+}
+
+static int genre_name_score(const char *q, const char *name) {
+	char nq[256], nn[256];
+	normalize_ascii(q, nq, sizeof nq);
+	normalize_ascii(name, nn, sizeof nn);
+	if (!nq[0] || !nn[0]) return 0;
+	if (!strcmp(nq, "rnb")) snprintf(nq, sizeof nq, "r b");
+	if (!strcmp(nq, nn)) return 100;
+
+	/* Exact match against any slash-delimited component (e.g. "Hip-Hop/Rap"). */
+	char copy[256];
+	snprintf(copy, sizeof copy, "%s", name);
+	char *save = NULL;
+	for (char *part = strtok_r(copy, "/", &save); part; part = strtok_r(NULL, "/", &save)) {
+		char np[128];
+		normalize_ascii(part, np, sizeof np);
+		if (np[0] && !strcmp(nq, np)) return 100;
+	}
+
+	int sc = match_score(q, name);
+	return sc >= 100 ? 95 : sc;
+}
+
+static int genre_child_count(const genre_node_t *nodes, int n_nodes, int idx) {
+	int cnt = 0;
+	for (int i = 0; i < n_nodes; i++)
+		if (nodes[i].parent_idx == idx) cnt++;
+	return cnt;
+}
+
+static int genre_tree_match(const genre_node_t *nodes, int n_nodes, const char *q,
+                            int min_score, int *out_score) {
+	int best_idx = -1, best_score = 0, best_depth = 99, best_kids = -1;
+	for (int i = 0; i < n_nodes; i++) {
+		if (nodes[i].depth == 0) continue; /* skip root "Music" node */
+		int sc = genre_name_score(q, nodes[i].name);
+		if (sc < min_score) continue;
+		int kids = genre_child_count(nodes, n_nodes, i);
+		if (best_idx < 0 || sc > best_score ||
+		    (sc == best_score && nodes[i].depth < best_depth) ||
+		    (sc == best_score && nodes[i].depth == best_depth && kids > best_kids)) {
+			best_idx = i;
+			best_score = sc;
+			best_depth = nodes[i].depth;
+			best_kids = kids;
+		}
+	}
+	if (out_score) *out_score = best_score;
+	return best_idx;
+}
+
+static int parse_rss_entry(const char *obj, int excl_holiday,
+                           const long long *owned, int n_owned,
+                           const recent_picks_t *recent, track_pool_t *pool) {
+	if (!obj || *obj != '{') return 0;
+	const char *id_obj = json_value(obj, "id");
+	if (!id_obj || *id_obj != '{') return 0;
+	const char *id_attr = json_value(id_obj, "attributes");
+	if (!id_attr || *id_attr != '{') return 0;
+	char id_str[32] = "";
+	if (!json_str(id_attr, "im:id", id_str, sizeof id_str)) return 0;
+	long long sid = strtoll(id_str, NULL, 10);
+	if (sid <= 0) return 0;
+
+	char title[128] = "", artist[128] = "", cat_term[64] = "";
+	const char *name_obj = json_value(obj, "im:name");
+	if (name_obj && *name_obj == '{') json_str(name_obj, "label", title, sizeof title);
+	const char *art_obj = json_value(obj, "im:artist");
+	if (art_obj && *art_obj == '{') json_str(art_obj, "label", artist, sizeof artist);
+	const char *cat_obj = json_value(obj, "category");
+	if (cat_obj && *cat_obj == '{') {
+		const char *cat_attr = json_value(cat_obj, "attributes");
+		if (cat_attr && *cat_attr == '{')
+			json_str(cat_attr, "term", cat_term, sizeof cat_term);
+	}
+
+	if (excl_holiday && (is_holiday_text(cat_term) || is_holiday_text(title)))
+		return 0;
+
+	track_pick_t t;
+	memset(&t, 0, sizeof t);
+	t.id = sid;
+	snprintf(t.artist, sizeof t.artist, "%s", artist);
+	snprintf(t.title, sizeof t.title, "%s", title);
+	t.is_owned = has_id_sorted(owned, n_owned, sid);
+	t.is_recent = recent_has_id(recent, sid);
+	pool_add(pool, &t);
+	return 1;
+}
+
+static int fetch_rss_genre(const char *gid, int excl_holiday,
+                           const long long *owned, int n_owned,
+                           const recent_picks_t *recent, track_pool_t *pool) {
+	char url[256], path[PATH_MAX];
+	snprintf(path, sizeof path, "%s/rss.json", dir_path);
+	snprintf(url, sizeof url,
+	         "https://itunes.apple.com/us/rss/topsongs/limit=100/genre=%s/json", gid);
+	if (mkdir_p(dir_path) != 0) return 0;
+	unlink(path);
+	if (!curl_get_timeout(url, path, "3")) { unlink(path); return 0; }
+	char *body = read_text_file(path);
+	unlink(path);
+	if (!body) return 0;
+
+	int before = pool->n;
+	const char *feed = json_value(body, "feed");
+	if (feed && *feed == '{') {
+		const char *entry = json_value(feed, "entry");
+		if (entry && *entry == '[') {
+			const char *p = entry + 1;
+			for (;;) {
+				p = skip_ws(p);
+				if (*p == ',') { p++; continue; }
+				if (*p != '{') break;
+				const char *end = skip_value(p);
+				if (!end) break;
+				parse_rss_entry(p, excl_holiday, owned, n_owned, recent, pool);
+				p = end;
+			}
+		} else if (entry && *entry == '{') {
+			parse_rss_entry(entry, excl_holiday, owned, n_owned, recent, pool);
+		}
+	}
+	free(body);
+	return pool->n - before;
+}
+
+static int pick_rss_feeds(const genre_node_t *nodes, int n_nodes, int match_idx,
+                          int excl_holiday, const recent_picks_t *recent,
+                          int max_feeds, const genre_node_t **out_nodes, int *out_n) {
+	int kids_fresh[128], nk_fresh = 0;
+	int kids_old[128], nk_old = 0;
+	for (int i = 0; i < n_nodes; i++) {
+		if (nodes[i].parent_idx != match_idx) continue;
+		if (excl_holiday && is_holiday_text(nodes[i].name)) continue;
+		if (!recent_has_sub(recent, nodes[i].id)) {
+			if (nk_fresh < 128) kids_fresh[nk_fresh++] = i;
+		} else {
+			if (nk_old < 128) kids_old[nk_old++] = i;
+		}
+	}
+	/* Shuffle each bucket with Fisher-Yates. */
+	for (int i = nk_fresh - 1; i > 0; i--) {
+		int j = (int)arc4random_uniform((uint32_t)(i + 1));
+		int t = kids_fresh[i]; kids_fresh[i] = kids_fresh[j]; kids_fresh[j] = t;
+	}
+	for (int i = nk_old - 1; i > 0; i--) {
+		int j = (int)arc4random_uniform((uint32_t)(i + 1));
+		int t = kids_old[i]; kids_old[i] = kids_old[j]; kids_old[j] = t;
+	}
+
+	int n = 0;
+	if (nk_fresh + nk_old >= 2) {
+		for (int i = 0; i < nk_fresh && n < max_feeds; i++)
+			out_nodes[n++] = &nodes[kids_fresh[i]];
+		for (int i = 0; i < nk_old && n < max_feeds; i++)
+			out_nodes[n++] = &nodes[kids_old[i]];
+	} else if (nk_fresh + nk_old == 1) {
+		int only = nk_fresh ? kids_fresh[0] : kids_old[0];
+		out_nodes[n++] = &nodes[only];
+		if (n < max_feeds) out_nodes[n++] = &nodes[match_idx];
+	} else {
+		out_nodes[n++] = &nodes[match_idx];
+	}
+	*out_n = n;
+	return n;
+}
+
+static int ids_contains(const long long *ids, int n, long long id) {
+	for (int i = 0; i < n; i++)
+		if (ids[i] == id) return 1;
+	return 0;
+}
+
+static int artist_pick_count(char artists[][128], int n_artists, const char *norm_a) {
+	if (!norm_a[0]) return 0;
+	int cnt = 0;
+	for (int i = 0; i < n_artists; i++)
+		if (!strcmp(artists[i], norm_a)) cnt++;
+	return cnt;
+}
+
+static void append_diversified(const track_pick_t *tier, int nt, int max_per_artist,
+                               int limit, long long *out_ids, char out_artists[][128],
+                               int *out_n) {
+	/* Pass 1: respect max_per_artist for diversity. */
+	for (int i = 0; i < nt && *out_n < limit; i++) {
+		if (ids_contains(out_ids, *out_n, tier[i].id)) continue;
+		char na[128];
+		normalize_ascii(tier[i].artist, na, sizeof na);
+		if (max_per_artist > 0 && na[0] &&
+		    artist_pick_count(out_artists, *out_n, na) >= max_per_artist) continue;
+		out_ids[*out_n] = tier[i].id;
+		snprintf(out_artists[*out_n], sizeof out_artists[0], "%s", na);
+		(*out_n)++;
+	}
+	/* Pass 2: overflow if still under limit. */
+	for (int i = 0; i < nt && *out_n < limit; i++) {
+		if (ids_contains(out_ids, *out_n, tier[i].id)) continue;
+		char na[128];
+		normalize_ascii(tier[i].artist, na, sizeof na);
+		out_ids[*out_n] = tier[i].id;
+		snprintf(out_artists[*out_n], sizeof out_artists[0], "%s", na);
+		(*out_n)++;
+	}
+}
+
+static int cmp_date_played(const void *a, const void *b) {
+	const track_pick_t *x = (const track_pick_t *)a;
+	const track_pick_t *y = (const track_pick_t *)b;
+	return (x->date_played > y->date_played) - (x->date_played < y->date_played);
+}
+
+static int sample_catalog_pool(track_pool_t *pool, int exclude_owned, int limit,
+                               long long *out_ids) {
+	if (pool->n == 0 || limit <= 0) return 0;
+	if (limit > MAX_STORE_IDS) limit = MAX_STORE_IDS;
+	shuffle_picks(pool->v, pool->n);
+
+	track_pick_t *t1 = malloc((size_t)pool->n * sizeof(*t1));
+	track_pick_t *t2 = malloc((size_t)pool->n * sizeof(*t2));
+	track_pick_t *t3 = malloc((size_t)pool->n * sizeof(*t3));
+	char (*artists)[128] = calloc((size_t)limit, 128);
+	if (!t1 || !t2 || !t3 || !artists) oom();
+	int n1 = 0, n2 = 0, n3 = 0;
+	for (int i = 0; i < pool->n; i++) {
+		if (!pool->v[i].is_recent && (!exclude_owned || !pool->v[i].is_owned))
+			t1[n1++] = pool->v[i];
+		else if (!pool->v[i].is_recent)
+			t2[n2++] = pool->v[i];
+		else
+			t3[n3++] = pool->v[i];
+	}
+	int out_n = 0;
+	append_diversified(t1, n1, 1, limit, out_ids, artists, &out_n);
+	append_diversified(t2, n2, 1, limit, out_ids, artists, &out_n);
+	append_diversified(t3, n3, 1, limit, out_ids, artists, &out_n);
+	free(t1); free(t2); free(t3); free(artists);
+	shuffle_ids(out_ids, out_n);
+	return out_n;
+}
+
+static int load_library_genre_pool(sqlite3 *h, const char *q,
+                                   const recent_picks_t *recent,
+                                   track_pool_t *pool, char *matched_name,
+                                   size_t matched_sz) {
+	if (!sch.genre_table) return 0;
+	sqlite3_stmt *gst = prepare(h, SQL_ALL_GENRES);
+	sqlite3_int64 gids[128];
+	int n_gids = 0, rc;
+	char exact_name[96] = "", short_name[96] = "";
+	int best_len = 9999;
+
+	char nq[256];
+	normalize_ascii(q, nq, sizeof nq);
+	if (!strcmp(nq, "rnb")) snprintf(nq, sizeof nq, "r b");
+
+	while ((rc = sqlite3_step(gst)) == SQLITE_ROW) {
+		const unsigned char *gt = sqlite3_column_text(gst, 2);
+		long long cnt = (long long)sqlite3_column_int64(gst, 1);
+		if (!gt || !*gt || cnt <= 0) continue;
+		const char *gname = (const char *)gt;
+		int sc = genre_name_score(q, gname);
+		char ng[256];
+		normalize_ascii(gname, ng, sizeof ng);
+		int word_hit = (sc == 100);
+		if (!word_hit && nq[0] && ng[0]) {
+			/* Include subgenres containing all query words (e.g. "Jazz" -> "Latin Jazz"). */
+			char qbuf[256];
+			snprintf(qbuf, sizeof qbuf, "%s", nq);
+			char *qw[16];
+			int nqw = split_words_buf(qbuf, qw, 16);
+			word_hit = (nqw > 0);
+			for (int i = 0; i < nqw; i++) {
+				if (!strstr(ng, qw[i])) { word_hit = 0; break; }
+			}
+		}
+		if (!word_hit) continue;
+		if (sc == 100 && !exact_name[0]) snprintf(exact_name, sizeof exact_name, "%s", gname);
+		int len = (int)strlen(gname);
+		if (len < best_len) { best_len = len; snprintf(short_name, sizeof short_name, "%s", gname); }
+		if (n_gids < 128) gids[n_gids++] = sqlite3_column_int64(gst, 0);
+	}
+	sqlite3_finalize(gst);
+	if (n_gids == 0) return 0;
+
+	if (matched_name && matched_sz)
+		snprintf(matched_name, matched_sz, "%s", exact_name[0] ? exact_name : short_name);
+
+	const char *title = sch.item_title ? "i.title" : "e.title";
+	const char *tj = sch.item_title ? "" : " LEFT JOIN item_extra e ON e.item_pid = i.item_pid";
+	const char *artist = sch.item_artist ? "COALESCE(NULLIF(ia.item_artist,''), aa.album_artist, '')" :
+	                     sch.person_name ? "COALESCE(NULLIF(p.name,''), aa.album_artist, '')" :
+	                     "COALESCE(aa.album_artist, '')";
+	const char *aj = sch.item_artist ? " LEFT JOIN item_artist ia ON ia.item_artist_pid = i.item_artist_pid" :
+	                 sch.person_name ? " LEFT JOIN person p ON p.person_pid = i.item_artist_pid" : "";
+	const char *stats_cols = sch.item_stats_table
+		? "COALESCE(st.play_count_user,0), COALESCE(st.date_played,0), COALESCE(st.skip_count_user,0), COALESCE(st.liked_state,0)"
+		: "0, 0, 0, 0";
+	const char *sj = sch.item_stats_table ? " LEFT JOIN item_stats st ON st.item_pid = i.item_pid" : "";
+
+	dbuf sql = {0};
+	dbuf_addf(&sql,
+	          "SELECT coalesce(nullif(s.subscription_store_item_id,0), s.asset_store_item_id),"
+	          " %s, %s, %s"
+	          " FROM item i JOIN item_store s ON s.item_pid = i.item_pid%s%s"
+	          " LEFT JOIN album_artist aa ON aa.album_artist_pid = i.album_artist_pid%s"
+	          " WHERE i.media_type = 8 AND i.genre_id IN (",
+	          artist, title, stats_cols, tj, aj, sj);
+	for (int i = 0; i < n_gids; i++)
+		dbuf_addf(&sql, "%s%lld", i ? "," : "", (long long)gids[i]);
+	dbuf_add(&sql, ")");
+
+	sqlite3_stmt *st = prepare(h, sql.buf);
+	free(sql.buf);
+	while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+		long long sid = (long long)sqlite3_column_int64(st, 0);
+		if (sid <= 0) continue;
+		const unsigned char *art = sqlite3_column_text(st, 1);
+		const unsigned char *ttl = sqlite3_column_text(st, 2);
+		track_pick_t t;
+		memset(&t, 0, sizeof t);
+		t.id = sid;
+		snprintf(t.artist, sizeof t.artist, "%s", art ? (const char *)art : "");
+		snprintf(t.title, sizeof t.title, "%s", ttl ? (const char *)ttl : "");
+		t.play_count = sqlite3_column_int(st, 3);
+		t.date_played = sqlite3_column_double(st, 4);
+		t.skip_count = sqlite3_column_int(st, 5);
+		t.liked = sqlite3_column_int(st, 6);
+		t.is_owned = 1;
+		t.is_recent = recent_has_id(recent, sid);
+		pool_add(pool, &t);
+	}
+	sqlite3_finalize(st);
+	return pool->n;
+}
+
+static int sample_library_pool(track_pool_t *pool, int limit, long long *out_ids) {
+	if (pool->n == 0 || limit <= 0) return 0;
+	if (limit > MAX_STORE_IDS) limit = MAX_STORE_IDS;
+	shuffle_picks(pool->v, pool->n);
+
+	track_pick_t *unplayed = malloc((size_t)pool->n * sizeof(*unplayed));
+	track_pick_t *played = malloc((size_t)pool->n * sizeof(*played));
+	track_pick_t *fallback = malloc((size_t)pool->n * sizeof(*fallback));
+	char (*artists)[128] = calloc((size_t)limit, 128);
+	if (!unplayed || !played || !fallback || !artists) oom();
+	int nu = 0, np = 0, nf = 0;
+	for (int i = 0; i < pool->n; i++) {
+		track_pick_t *t = &pool->v[i];
+		if (t->skip_count >= 2 || t->is_recent) {
+			fallback[nf++] = *t;
+		} else if (t->play_count == 0) {
+			unplayed[nu++] = *t;
+		} else {
+			played[np++] = *t;
+		}
+	}
+	if (np > 1) {
+		qsort(played, (size_t)np, sizeof(*played), cmp_date_played);
+		int half = np / 2;
+		if (half > 1) shuffle_picks(played, half);
+		if (np - half > 1) shuffle_picks(played + half, np - half);
+	}
+	int out_n = 0;
+	append_diversified(unplayed, nu, 2, limit, out_ids, artists, &out_n);
+	append_diversified(played, np, 2, limit, out_ids, artists, &out_n);
+	append_diversified(fallback, nf, 2, limit, out_ids, artists, &out_n);
+	free(unplayed); free(played); free(fallback); free(artists);
+	shuffle_ids(out_ids, out_n);
+	return out_n;
+}
+
+static int send_store_queue(const long long *ids, int n, const char *mode,
+                            const char *matched, const char *kind,
+                            const char *source, const char *detail,
+                            int as_json) {
+	long long send_ids[MAX_STORE_IDS];
+	int send_n = n > MAX_STORE_IDS ? MAX_STORE_IDS : n;
+	memcpy(send_ids, ids, (size_t)send_n * sizeof(long long));
+
+	/* next and append must not re-queue the track already playing. */
+	if (send_n > 0 && (!strcmp(mode, "next") || !strcmp(mode, "append"))) {
+		long long playing = playing_store_id();
+		if (playing != 0) {
+			int kept = 0;
+			for (int i = 0; i < send_n; i++)
+				if (send_ids[i] != playing) send_ids[kept++] = send_ids[i];
+			if (kept == 0) local_fail("that track is the only one and it is already playing");
+			send_n = kept;
+		}
+	}
+
+	char *qargs = store_args(send_ids, send_n, mode, NULL);
+	request_t req = { "queueByStore", qargs };
+	char *qdata = NULL;
+	int rc = exec_request(&req, as_json, &qdata);
+	free(qargs);
+	if (rc != 0) return rc;
+
+	if (as_json) {
+		dbuf out = {0};
+		size_t len = qdata ? strlen(qdata) : 0;
+		while (len > 0 && isspace((unsigned char)qdata[len - 1])) len--;
+		if (len >= 2 && qdata[0] == '{' && qdata[len - 1] == '}') {
+			dbuf_reserve(&out, len);
+			memcpy(out.buf, qdata, len - 1);
+			out.len = len - 1;
+			out.buf[out.len] = '\0';
+			dbuf_add(&out, len > 2 ? ",\"matched\":" : "\"matched\":");
+			dbuf_add_escaped(&out, matched);
+			dbuf_add(&out, ",\"kind\":");
+			dbuf_add_escaped(&out, kind);
+			if (source && *source) {
+				dbuf_add(&out, ",\"source\":");
+				dbuf_add_escaped(&out, source);
+			}
+			if (detail && *detail) {
+				dbuf_add(&out, ",\"detail\":");
+				dbuf_add_escaped(&out, detail);
+			}
+			dbuf_add(&out, "}");
+			puts(out.buf);
+			free(out.buf);
+		} else {
+			printf("%s\n", qdata);
+		}
+	} else {
+		if (!strcmp(kind, "song")) {
+			printf("%s (song)\n", matched);
+		} else if (detail && *detail) {
+			printf("%s (%s, %d track%s: %s)\n",
+			       matched, kind, send_n, send_n == 1 ? "" : "s", detail);
+		} else if (source && *source) {
+			printf("%s (%s, %d track%s, %s)\n",
+			       matched, kind, send_n, send_n == 1 ? "" : "s", source);
+		} else {
+			printf("%s (%s, %d track%s)\n",
+			       matched, kind, send_n, send_n == 1 ? "" : "s");
+		}
+	}
+	free(qdata);
+	return 0;
+}
+
+static int run_genre_queue(sqlite3 *h, const char *query, const char *source,
+                           int limit, const char *mode,
+                           const genre_node_t *nodes, int n_nodes,
+                           int tree_idx, int did_fetch_tree, int as_json) {
+	if (limit <= 0) limit = DEFAULT_GENRE_LIMIT;
+	if (limit > MAX_STORE_IDS) limit = MAX_STORE_IDS;
+
+	recent_picks_t recent;
+	recent_load(&recent);
+	int excl_holiday = !is_holiday_query(query);
+
+	long long *owned = NULL;
+	int n_owned = 0;
+	if (!strcmp(source, "catalog"))
+		n_owned = load_owned_store_ids(h, &owned);
+
+	track_pool_t cat_pool = {0}, lib_pool = {0};
+	char cat_name[96] = "", lib_name[96] = "", detail[160] = "";
+	const genre_node_t *feeds[2] = {0};
+	int n_feeds = 0;
+
+	if (strcmp(source, "library") != 0 && tree_idx >= 0 && n_nodes > 0) {
+		snprintf(cat_name, sizeof cat_name, "%s", nodes[tree_idx].name);
+		int max_feeds = did_fetch_tree ? 1 : 2;
+		pick_rss_feeds(nodes, n_nodes, tree_idx, excl_holiday, &recent,
+		               max_feeds, feeds, &n_feeds);
+		for (int i = 0; i < n_feeds; i++) {
+			int added = fetch_rss_genre(feeds[i]->id, excl_holiday, owned,
+			                            n_owned, &recent, &cat_pool);
+			if (added > 0) {
+				if (detail[0]) strncat(detail, " + ", sizeof detail - strlen(detail) - 1);
+				strncat(detail, feeds[i]->name, sizeof detail - strlen(detail) - 1);
+			}
+		}
+	}
+	free(owned);
+
+	int need_lib = !strcmp(source, "library") || !strcmp(source, "mix") || cat_pool.n == 0;
+	if (need_lib)
+		load_library_genre_pool(h, query, &recent, &lib_pool, lib_name, sizeof lib_name);
+
+	long long final_ids[MAX_STORE_IDS];
+	int final_n = 0;
+	const char *used_source = source;
+
+	if (!strcmp(source, "library")) {
+		final_n = sample_library_pool(&lib_pool, limit, final_ids);
+		used_source = "library";
+		detail[0] = '\0';
+	} else if (!strcmp(source, "mix") && cat_pool.n > 0 && lib_pool.n > 0) {
+		int target_cat = (limit * 7) / 10;
+		if (target_cat < 1) target_cat = 1;
+		long long cat_ids[MAX_STORE_IDS], lib_ids[MAX_STORE_IDS];
+		int cn = sample_catalog_pool(&cat_pool, 1, target_cat, cat_ids);
+		int target_lib = limit - cn;
+		if (target_lib < 1) target_lib = 1;
+		int ln = sample_library_pool(&lib_pool, target_lib, lib_ids);
+		for (int i = 0; i < cn && final_n < limit; i++) final_ids[final_n++] = cat_ids[i];
+		for (int i = 0; i < ln && final_n < limit; i++) {
+			if (!ids_contains(final_ids, final_n, lib_ids[i]))
+				final_ids[final_n++] = lib_ids[i];
+		}
+		if (final_n < limit && cn == target_cat) {
+			/* Top up from catalog if library was smaller. */
+			long long extra[MAX_STORE_IDS];
+			int en = sample_catalog_pool(&cat_pool, 1, limit, extra);
+			for (int i = 0; i < en && final_n < limit; i++)
+				if (!ids_contains(final_ids, final_n, extra[i]))
+					final_ids[final_n++] = extra[i];
+		}
+		shuffle_ids(final_ids, final_n);
+		used_source = "mix";
+		if (detail[0]) {
+			char tmp[160];
+			snprintf(tmp, sizeof tmp, "mix: %s", detail);
+			snprintf(detail, sizeof detail, "%s", tmp);
+		}
+	} else if (cat_pool.n > 0) {
+		final_n = sample_catalog_pool(&cat_pool, !strcmp(source, "catalog"), limit, final_ids);
+		used_source = "catalog";
+	} else if (lib_pool.n > 0) {
+		final_n = sample_library_pool(&lib_pool, limit, final_ids);
+		used_source = "library";
+		detail[0] = '\0';
+	}
+
+	pool_free(&cat_pool);
+	pool_free(&lib_pool);
+
+	if (final_n == 0)
+		local_fail("no playable tracks found for genre \"%s\"", query);
+
+	const char *label = cat_name[0] ? cat_name : (lib_name[0] ? lib_name : query);
+	int rc = send_store_queue(final_ids, final_n, mode, label, "genre",
+	                          used_source, detail, as_json);
+	if (rc == 0) {
+		recent_add_ids(&recent, final_ids, final_n);
+		for (int i = 0; i < n_feeds; i++)
+			recent_add_sub(&recent, feeds[i]->id);
+		recent_save(&recent);
+	}
+	return rc;
+}
+
+static int store_ids_sampled(sqlite3 *h, const char *sql, sqlite3_int64 pid,
+                             int shuffle, int limit, long long *ids) {
+	sqlite3_stmt *st = prepare(h, sql);
+	sqlite3_bind_int64(st, 1, pid);
+	long long *all = NULL;
+	int n = 0, cap = 0, rc;
+	while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+		if (sqlite3_column_type(st, 0) == SQLITE_NULL) continue;
+		long long id = (long long)sqlite3_column_int64(st, 0);
+		if (id <= 0) continue;
+		if (n >= cap) {
+			int ncap = cap ? cap * 2 : 64;
+			long long *na = realloc(all, (size_t)ncap * sizeof(long long));
+			if (!na) oom();
+			all = na;
+			cap = ncap;
+		}
+		all[n++] = id;
+	}
+	if (rc != SQLITE_DONE) {
+		free(all);
+		sqlite3_finalize(st);
+		local_fail("library query failed: %s", sqlite3_errmsg(h));
+	}
+	sqlite3_finalize(st);
+	if (shuffle && n > 1) shuffle_ids(all, n);
+	int cap_n = limit > 0 ? limit : MAX_STORE_IDS;
+	if (cap_n > MAX_STORE_IDS) cap_n = MAX_STORE_IDS;
+	int keep = n > cap_n ? cap_n : n;
+	if (keep > 0) memcpy(ids, all, (size_t)keep * sizeof(long long));
+	free(all);
+	return keep;
+}
+
+static const char *effective_genre_source(const char *explicit_source) {
+	if (explicit_source && *explicit_source) return explicit_source;
+	static addon_prefs_t prefs;
+	read_addon_prefs(&prefs);
+	return prefs.genre_source[0] ? prefs.genre_source : "catalog";
+}
+
+static genre_node_t g_genre_nodes[MAX_GENRE_NODES];
+
 int main(int argc, char **argv) {
+	g_cmd_start_s = now_seconds();
 	char **av = malloc(sizeof(char *) * (size_t)(argc + 1));
 	if (!av) oom();
 	int as_json = 0, ac = 0;
@@ -3527,13 +4568,16 @@ int main(int argc, char **argv) {
 	    !strcmp(a, "toggle") || !strcmp(a, "next") || !strcmp(a, "prev")) {
 		if (ac != 1) return usage_error("this command takes no arguments");
 		req.action = a;
-	} else if (!strcmp(a, "find") || !strcmp(a, "album") || !strcmp(a, "artist") || !strcmp(a, "song")) {
+	} else if (!strcmp(a, "find") || !strcmp(a, "genre") || !strcmp(a, "playlist") ||
+	           !strcmp(a, "album") || !strcmp(a, "artist") || !strcmp(a, "song")) {
 		/* Words without quotes join into one query, and flags may appear
 		 * before or after them. For song, words after --artist or --album
 		 * are that name, up to the other one. rc flattens argv, so this is
 		 * what makes "rc music album Kind of Blue" work. */
 		char query[4096] = "", artist[4096] = "", album[4096] = "";
-		int in_artist = 0, in_album = 0;
+		int in_artist = 0, in_album = 0, do_shuffle = 0;
+		long limit = 0;
+		const char *explicit_source = NULL;
 		char *dst = query;
 		size_t cap = sizeof query;
 		const char *mode = "replace";
@@ -3552,9 +4596,34 @@ int main(int argc, char **argv) {
 				dst = album; cap = sizeof album;
 				continue;
 			}
+			if ((!strcmp(a, "find") || !strcmp(a, "genre")) && !strcmp(av[i], "--source")) {
+				if (++i >= ac) return usage_error("--source needs catalog, mix or library");
+				if (strcmp(av[i], "catalog") && strcmp(av[i], "mix") && strcmp(av[i], "library"))
+					return usage_error("--source must be catalog, mix or library");
+				explicit_source = av[i];
+				continue;
+			}
+			if ((!strcmp(a, "find") || !strcmp(a, "genre") || !strcmp(a, "playlist")) &&
+			    !strcmp(av[i], "--limit")) {
+				if (++i >= ac) return usage_error("--limit needs a number");
+				char *end = NULL;
+				limit = strtol(av[i], &end, 10);
+				if (end == av[i] || *end || limit <= 0)
+					return usage_error("--limit needs a positive number");
+				if (limit > MAX_STORE_IDS) limit = MAX_STORE_IDS;
+				continue;
+			}
+			if (!strcmp(a, "playlist") && !strcmp(av[i], "--shuffle")) {
+				do_shuffle = 1;
+				continue;
+			}
 			if (av[i][0] == '-' && av[i][1] == '-')
 				return usage_error(!strcmp(a, "song")
 				                   ? "expected --artist, --album, --replace, --append or --next"
+				                   : (!strcmp(a, "find") || !strcmp(a, "genre"))
+				                   ? "expected --source, --limit, --replace, --append or --next"
+				                   : !strcmp(a, "playlist")
+				                   ? "expected --shuffle, --limit, --replace, --append or --next"
 				                   : "expected --replace, --append or --next");
 			if (query_add(dst, cap, av[i]) != 0)
 				return usage_error("query is too long");
@@ -3563,62 +4632,163 @@ int main(int argc, char **argv) {
 		if (in_artist && !artist[0]) return usage_error("--artist needs a name");
 		if (in_album && !album[0]) return usage_error("--album needs a name");
 
-		/* Resolve the name, read its store IDs in play order, and queue
-		 * those: queueByStore needs no library access in the tweak. Fall
-		 * back to the old persistent-ID path when nothing has a store ID. */
+		/* Explicit genre command */
+		if (!strcmp(a, "genre")) {
+			const char *source = effective_genre_source(explicit_source);
+			sqlite3 *h = open_db();
+			ensure_schema(h);
+			int n_nodes = 0, did_fetch = 0, tree_idx = -1, tree_score = 0;
+			if (strcmp(source, "library") != 0) {
+				n_nodes = genre_tree_load(g_genre_nodes, MAX_GENRE_NODES, 1, &did_fetch);
+				if (n_nodes > 0)
+					tree_idx = genre_tree_match(g_genre_nodes, n_nodes, query, 70, &tree_score);
+			}
+			int rc = run_genre_queue(h, query, source, (int)(limit > 0 ? limit : DEFAULT_GENRE_LIMIT),
+			                         mode, g_genre_nodes, n_nodes, tree_idx, did_fetch, as_json);
+			close_db(h);
+			return rc;
+		}
+
+		/* Explicit playlist command */
+		if (!strcmp(a, "playlist")) {
+			sqlite3 *h = open_db();
+			ensure_schema(h);
+			if (!sch.container_table || !sch.container_item_table) {
+				close_db(h);
+				local_fail("library database has no playlist tables");
+			}
+			sqlite3_int64 pid = 0;
+			char pl_title[256] = "";
+			if (!resolve_named_try(h, "playlist", query, SQL_PLAYLISTS, SQL_ALL_PLAYLISTS,
+			                       NULL, 1, &pid, NULL, NULL, pl_title, sizeof pl_title)) {
+				close_db(h);
+				return 1;
+			}
+			long long ids[MAX_STORE_IDS];
+			int n = store_ids_sampled(h, SQL_STORE_PLAYLIST, pid, do_shuffle, (int)limit, ids);
+			close_db(h);
+			if (n == 0) local_fail("no playable tracks in playlist \"%s\"", pl_title[0] ? pl_title : query);
+			return send_store_queue(ids, n, mode, pl_title[0] ? pl_title : query,
+			                        "playlist", do_shuffle ? "shuffled" : "", "", as_json);
+		}
+
+		/* Resolve the name, read its store IDs, and queue through queueByStore.
+		 * Fall back to persistent-ID queueByID only when nothing has a store ID. */
 		sqlite3 *h = open_db();
 		ensure_schema(h);
 		sqlite3_int64 pid = 0;
 		const char *kind = a;
 		const char *store_sql = SQL_STORE_ALBUM;
+		char matched_title[256] = "";
+		int shuffle_result = 0;
 		if (!strcmp(a, "find")) {
-			sqlite3_int64 artist_pid = 0, album_pid = 0, song_pid = 0;
-			int artist_score = 0, album_score = 0, song_score = 0;
+			const char *source = effective_genre_source(explicit_source);
+			sqlite3_int64 artist_pid = 0, album_pid = 0, song_pid = 0, pl_pid = 0, lib_genre_pid = 0;
+			int artist_score = 0, album_score = 0, song_score = 0, pl_score = 0, lib_genre_score = 0;
+			long long artist_cnt = 0, album_cnt = 0, song_cnt = 0, pl_cnt = 0, lib_genre_cnt = 0;
 			char artist_title[256] = "", album_title[256] = "", song_title[256] = "";
-			resolve_named_try(h, "artist", query, SQL_ARTISTS, SQL_ALL_ARTISTS, SQL_TRY_ARTISTS,
-			                  0, &artist_pid, &artist_score, artist_title, sizeof artist_title);
-			resolve_named_try(h, "album", query, SQL_ALBUMS, SQL_ALL_ALBUMS, SQL_TRY_ALBUMS,
-			                  0, &album_pid, &album_score, album_title, sizeof album_title);
-			resolve_song_try(h, query, NULL, NULL, 0, &song_pid, &song_score, song_title, sizeof song_title);
+			char pl_title[256] = "", lib_genre_title[256] = "";
 
+			resolve_named_try(h, "artist", query, sql_artists, sql_all_artists, SQL_TRY_ARTISTS,
+			                  0, &artist_pid, &artist_score, &artist_cnt, artist_title, sizeof artist_title);
+			resolve_named_try(h, "album", query, SQL_ALBUMS, SQL_ALL_ALBUMS, SQL_TRY_ALBUMS,
+			                  0, &album_pid, &album_score, &album_cnt, album_title, sizeof album_title);
+			resolve_song_try(h, query, NULL, NULL, 0, &song_pid, &song_score, &song_cnt, song_title, sizeof song_title);
+			if (sch.container_table && sch.container_item_table) {
+				resolve_named_try(h, "playlist", query, SQL_PLAYLISTS, SQL_ALL_PLAYLISTS, NULL,
+				                  0, &pl_pid, &pl_score, &pl_cnt, pl_title, sizeof pl_title);
+			}
+			if (sch.genre_table) {
+				resolve_named_try(h, "genre", query, SQL_GENRES, SQL_ALL_GENRES, NULL,
+				                  0, &lib_genre_pid, &lib_genre_score, &lib_genre_cnt, lib_genre_title, sizeof lib_genre_title);
+				if (lib_genre_cnt > 0 && lib_genre_score < 100 &&
+				    genre_name_score(query, lib_genre_title) == 100) {
+					lib_genre_score = 100;
+				}
+			}
+
+			int n_nodes = 0, did_fetch = 0, tree_idx = -1, tree_score = 0;
+			if (strcmp(source, "library") != 0) {
+				n_nodes = genre_tree_load(g_genre_nodes, MAX_GENRE_NODES, 1, &did_fetch);
+				if (n_nodes > 0)
+					tree_idx = genre_tree_match(g_genre_nodes, n_nodes, query, 85, &tree_score);
+			}
+			int genre_exact = (tree_score == 100) || (lib_genre_score == 100 && lib_genre_cnt > 0);
+			int genre_best_score = tree_score;
+			if (lib_genre_cnt > 0 && lib_genre_score > genre_best_score)
+				genre_best_score = lib_genre_score;
+
+			/* 1. Exact canonical genre beats substring entity hits (and incidental
+			 *    single-word album/song titles sharing a genre name). */
+			if (genre_exact) {
+				int rc = run_genre_queue(h, query, source,
+				                         (int)(limit > 0 ? limit : DEFAULT_GENRE_LIMIT),
+				                         mode, g_genre_nodes, n_nodes, tree_idx, did_fetch, as_json);
+				close_db(h);
+				return rc;
+			}
+
+			/* 2. Best match across artist, album, song, playlist (score first, then count). */
 			int best_score = 0;
-			if (artist_score > best_score) {
-				best_score = artist_score;
-				pid = artist_pid;
-				kind = "artist";
-				store_sql = SQL_STORE_ARTIST;
+			long long best_cnt = -1;
+			if (artist_score > best_score || (artist_score == best_score && artist_score > 0 && artist_cnt > best_cnt)) {
+				best_score = artist_score; best_cnt = artist_cnt;
+				pid = artist_pid; kind = "artist"; store_sql = sql_store_artist_full;
+				snprintf(matched_title, sizeof matched_title, "%s", artist_title);
 			}
-			if (album_score > best_score) {
-				best_score = album_score;
-				pid = album_pid;
-				kind = "album";
-				store_sql = SQL_STORE_ALBUM;
+			if (album_score > best_score || (album_score == best_score && album_score > 0 && album_cnt > best_cnt)) {
+				best_score = album_score; best_cnt = album_cnt;
+				pid = album_pid; kind = "album"; store_sql = SQL_STORE_ALBUM;
+				snprintf(matched_title, sizeof matched_title, "%s", album_title);
 			}
-			if (song_score > best_score) {
-				best_score = song_score;
-				pid = song_pid;
-				kind = "song";
-				store_sql = SQL_STORE_SONG;
+			if (pl_score > best_score || (pl_score == best_score && pl_score > 0 && pl_cnt > best_cnt)) {
+				best_score = pl_score; best_cnt = pl_cnt;
+				pid = pl_pid; kind = "playlist"; store_sql = SQL_STORE_PLAYLIST;
+				snprintf(matched_title, sizeof matched_title, "%s", pl_title);
 			}
+			if (song_score > best_score || (song_score == best_score && song_score > 0 && song_cnt > best_cnt)) {
+				best_score = song_score; best_cnt = song_cnt;
+				pid = song_pid; kind = "song"; store_sql = SQL_STORE_SONG;
+				snprintf(matched_title, sizeof matched_title, "%s", song_title);
+			}
+
+			/* 3. Strong non-exact genre beats weaker substring/fuzzy entity hits. */
+			if (best_score < 100 && genre_best_score >= 85 && genre_best_score >= best_score) {
+				int rc = run_genre_queue(h, query, source,
+				                         (int)(limit > 0 ? limit : DEFAULT_GENRE_LIMIT),
+				                         mode, g_genre_nodes, n_nodes, tree_idx, did_fetch, as_json);
+				close_db(h);
+				return rc;
+			}
+
 			if (best_score == 0) {
 				char hint[512] = "";
 				suggest(h, SQL_TRY_ARTISTS, query, hint, sizeof hint);
 				if (!hint[0]) suggest(h, SQL_TRY_ALBUMS, query, hint, sizeof hint);
 				if (!hint[0]) suggest(h, sql_try_songs, query, hint, sizeof hint);
-				local_fail("no artist, album or song matched \"%s\"%s", query, hint);
+				close_db(h);
+				local_fail("no artist, album, song, playlist or genre matched \"%s\"%s", query, hint);
 			}
+
+			if (!strcmp(kind, "artist")) shuffle_result = 1;
 		} else if (!strcmp(a, "album")) {
-			pid = resolve_named(h, "album", query, SQL_ALBUMS, SQL_ALL_ALBUMS, SQL_TRY_ALBUMS);
+			resolve_named_try(h, "album", query, SQL_ALBUMS, SQL_ALL_ALBUMS, SQL_TRY_ALBUMS,
+			                  1, &pid, NULL, NULL, matched_title, sizeof matched_title);
 		} else if (!strcmp(a, "artist")) {
-			pid = resolve_named(h, "artist", query, SQL_ARTISTS, SQL_ALL_ARTISTS, SQL_TRY_ARTISTS);
-			store_sql = SQL_STORE_ARTIST;
+			resolve_named_try(h, "artist", query, sql_artists, sql_all_artists, SQL_TRY_ARTISTS,
+			                  1, &pid, NULL, NULL, matched_title, sizeof matched_title);
+			store_sql = sql_store_artist_full;
 		} else {
-			pid = resolve_song(h, query, artist[0] ? artist : NULL,
-			                   album[0] ? album : NULL);
+			resolve_song_try(h, query, artist[0] ? artist : NULL,
+			                 album[0] ? album : NULL, 1, &pid, NULL, NULL,
+			                 matched_title, sizeof matched_title);
 			store_sql = SQL_STORE_SONG;
 		}
+
 		long long ids[MAX_STORE_IDS];
-		int n = store_ids(h, store_sql, pid, ids, kind);
+		int n = (!strcmp(kind, "playlist") || (!strcmp(a, "find") && !strcmp(kind, "artist")))
+			? store_ids_sampled(h, store_sql, pid, shuffle_result, (int)limit, ids)
+			: store_ids(h, store_sql, pid, ids, kind);
 		close_db(h);
 
 		/* An album name queues the catalogue's full running order, so tracks
@@ -3632,32 +4802,18 @@ int main(int argc, char **argv) {
 			}
 		}
 
-		/* next and append must not re-queue the track already playing. */
-		if (n > 0 && (!strcmp(mode, "next") || !strcmp(mode, "append"))) {
-			long long playing = playing_store_id();
-			if (playing != 0) {
-				int kept = 0;
-				for (int i = 0; i < n; i++)
-					if (ids[i] != playing) ids[kept++] = ids[i];
-				if (kept == 0) local_fail("that track is the only one and it is already playing");
-				n = kept;
-			}
-		}
-
 		if (n > 0) {
-			req.action = "queueByStore";
-			owned_args = store_args(ids, n, mode, NULL);
-			req.args = owned_args;
-		} else {
-			fprintf(stderr, "note: no stream ids for this %s, using library path\n", kind);
-			char pidbuf[24];
-			pid_string(pid, pidbuf, sizeof pidbuf);
-			req.action = "queueByID";
-			if (arg_str(&args, "property", kind) != 0 ||
-			    arg_str(&args, "id", pidbuf) != 0 ||
-			    arg_str(&args, "mode", mode) != 0)
-				return usage_error("argument contains control characters or is too long");
+			return send_store_queue(ids, n, mode, matched_title[0] ? matched_title : query,
+			                        kind, shuffle_result ? "shuffled" : "", "", as_json);
 		}
+		fprintf(stderr, "note: no stream ids for this %s, using library path\n", kind);
+		char pidbuf[24];
+		pid_string(pid, pidbuf, sizeof pidbuf);
+		req.action = "queueByID";
+		if (arg_str(&args, "property", kind) != 0 ||
+		    arg_str(&args, "id", pidbuf) != 0 ||
+		    arg_str(&args, "mode", mode) != 0)
+			return usage_error("argument contains control characters or is too long");
 	} else if (!strcmp(a, "search")) {
 		char query[4096] = "";
 		long limit = DEFAULT_LIMIT;

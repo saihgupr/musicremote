@@ -94,6 +94,8 @@
           "title": "Kind",
           "choices": [
             { "word": "any", "label": "Anything", "value": "find" },
+            { "word": "genre", "label": "Genre", "value": "genre" },
+            { "word": "playlist", "label": "Playlist", "value": "playlist" },
             { "word": "artist", "label": "Artist", "value": "artist" },
             { "word": "album", "label": "Album", "value": "album" },
             { "word": "song", "label": "Song", "value": "song" }
@@ -216,6 +218,20 @@
       "key": "alwaysPlay",
       "default": false,
       "note": "Start playing on the receiving device even when transferring while paused."
+    },
+    {
+      "id": "genre_source",
+      "title": "Genre Source",
+      "type": "choice",
+      "domain": "com.saihgupr.musicremote.addon",
+      "key": "genreSource",
+      "default": "catalog",
+      "choices": [
+        { "value": "catalog", "label": "Fresh Catalog" },
+        { "value": "mix", "label": "Catalog + Library Mix" },
+        { "value": "library", "label": "Library Only" }
+      ],
+      "note": "Where genre queries pull tracks from. Fresh Catalog rotates Apple Music subgenres and falls back to your library offline."
     },
     {
       "id": "auto_clear_queue",

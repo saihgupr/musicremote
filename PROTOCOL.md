@@ -74,6 +74,33 @@ per request.
 Persistent IDs in `queueByID` are 64-bit, so they travel as decimal strings and
 negative SQLite values are reinterpreted as unsigned.
 
+### Name resolution
+
+Name commands (`find`, `artist`, `album`, `song`, `albumof`) resolve a subject
+from the library first, and only when the library has no match fall back to
+Apple's public iTunes Search API:
+
+    /search?term=…&entity=song&attribute=artistTerm   artist mix (popular tracks)
+    /search?term=…&entity=song&attribute=songTerm     song
+    /search?term=…&entity=album&attribute=albumTerm   album
+    /lookup?id=…&entity=song&limit=200                an album's running order
+
+Every request carries `country=` from the device's locale (`MUSICREMOTE_COUNTRY`
+overrides it) and `media=music`. Responses are cached in
+`/var/mobile/Media/.musicremote/cat-<hash>.json`: 24 h for a hit, 1 h for an
+empty answer, and a stale cache is used when the network or rate limit fails.
+Playlists stay library-only: Apple Music account playlists need MusicKit, which
+the CLI does not link.
+
+A subject is what the user named (artist, album, song, playlist, genre) and the
+play shape is what gets queued (`--play match` or `--play album`). `--play album`
+(and the `albumof` verb) rewrites a song into the album it is on: the library
+row for a library song, or the best catalogue album carrying that track for a
+catalogue song, skipping various-artists sets and tribute albums and preferring
+a studio album over compilations. Catalogue candidates are compared by match
+score, then relevance position in Apple's results, then kind (artist, song,
+album). `--dry-run` prints the resolved queue without sending it.
+
 ## Response
 
 ```json
@@ -117,8 +144,8 @@ an alias for `queue`):
 For albums, the playing track's store ID is looked up against Apple's public
 iTunes API and the album's full running order replaces the library list, so a
 partly added album still plays end to end. The library list is the fallback
-when the lookup fails. Artists stay library-only. `queueByStore` remains the
-only transport.
+when the lookup fails. `queue artist` (the playing artist's other tracks) stays
+library-only. `queueByStore` remains the only transport.
 
 `queueByStore` data adds `queued`, `mode`, and the same status fields.
 `queueByID` adds `mode` and `id` but no `queued`.
@@ -139,5 +166,5 @@ That also covers the case of queueing the album whose first track is playing.
   Music starts can take about 5 s), then reports that SpringBoard did not
   answer.
 - One request in flight at a time. The CLI holds the lock file.
-- Name matching lives in the CLI, against the database. The tweak's query
-  actions exist only for compatibility.
+- Name matching lives in the CLI, against the database (and, for a miss,
+  Apple's catalogue). The tweak's query actions exist only for compatibility.

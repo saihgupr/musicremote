@@ -98,7 +98,8 @@
             { "word": "playlist", "label": "Playlist", "value": "playlist" },
             { "word": "artist", "label": "Artist", "value": "artist" },
             { "word": "album", "label": "Album", "value": "album" },
-            { "word": "song", "label": "Song", "value": "song" }
+            { "word": "song", "label": "Song", "value": "song" },
+            { "word": "albumof", "label": "Song's Album", "value": "albumof" }
           ]
         }
       ],

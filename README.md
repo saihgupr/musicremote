@@ -9,7 +9,8 @@ Two pieces, one package:
   notification, reads a request file, talks to `MPMusicPlayerController`'s
   system player (which is Music.app), and writes a response file.
 - `musicremote` is a small CLI on the device that resolves names against the
-  iTunes library database and sends the request.
+  iTunes library database, falling back to Apple Music's catalogue when the
+  library has no match, and sends the request.
 
 <p>
   <img src="images/addon-1.png" width="240" alt="MusicRemote RemoteCompanion add-on settings" />
@@ -72,6 +73,10 @@ musicremote artist "Rabih Abou-Khalil"
 musicremote song "Remembering Machghara"
 musicremote song Fertilizer --artist Frank Ocean
 musicremote song Paranoid Android --album OK Computer
+musicremote find "Scott Joplin"        # artist, album, song or playlist, best match
+musicremote find "Kind of Blue"        # the album, from the catalogue if not in the library
+musicremote find "The Entertainer" --as song --play album
+musicremote albumof "The Entertainer"  # the whole album that song is on
 musicremote queue album                 # the playing album, plays next
 musicremote queue album --rest          # only the tracks after this one, at the end
 musicremote queue album --append        # the playing album, at the end
@@ -158,12 +163,31 @@ An album is resolved through Apple's public iTunes lookup, not just the local
 library, so an album with only a few songs added still plays end to end. That
 needs network; without it the library's own tracks are used.
 
+Names that are not in the library at all are looked up in Apple Music's
+catalogue through the same public iTunes API, so `find "Scott Joplin"`,
+`album "Kind of Blue"` and `song "Yesterday"` play even when nothing of that
+artist, album or song was added to the library. The library always wins when
+it has a match, `--source library` keeps `find` library-only, and playlists
+stay library-only (Apple Music account playlists need MusicKit).
+
+`find` picks the best match across artist, album, song, playlist and genre;
+`--as artist|album|song` narrows the kind. `--play album` (or the `albumof`
+verb, "Song's Album" in the add-on) plays the whole album a song is on: the
+library album for a library song, or for a catalogue song the album that
+carries it, skipping various-artists sets and tribute albums and preferring a
+studio album over compilations. `--dry-run` prints the resolved queue without
+sending it. Catalogue lookups are cached in `/var/mobile/Media/.musicremote/`
+for 24 hours (an hour for a miss), so a repeat is instant and works offline
+after the first hit.
+
 ## Limits
 
 - 600 tracks per request (the wire body is built dynamically).
 - `status` right after a queue change can be one step stale; the player
   transitions asynchronously, ask again a second later.
 - Track matching is ASCII-folded. `brucke` does not find `Brücke`.
+- Catalogue fallback needs network (and an Apple Music subscription to play
+  catalogue-only tracks); a cached result still works offline.
 - The tweak's own `queueAlbum` / `queueArtist` / `queueByID` actions remain for
   compatibility but only see downloaded items. Do not use them.
 

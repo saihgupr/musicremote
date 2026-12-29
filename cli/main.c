@@ -2721,10 +2721,30 @@ static int cmd_current(int ac, char **av, int as_json) {
 
 /* ---------- handoff / transfer ---------- */
 
-#define RC_PLIST_PATH   "/var/mobile/Documents/rc_triggers.plist"
-#define ADDON_DOMAIN    "com.saihgupr.musicremote.addon"
-#define SSH_TIMEOUT_MS  20000
-#define MAX_RC_TARGETS  64
+#define RC_PLIST_PATH_NEW     "/var/mobile/Documents/RemoteCompanion/rc_triggers.plist"
+#define RC_PLIST_PATH_LEGACY  "/var/mobile/Documents/rc_triggers.plist"
+#define RC_MIGRATION_MARKER   "/var/mobile/Documents/RemoteCompanion/.migration-v1-complete"
+#define ADDON_DOMAIN          "com.saihgupr.musicremote.addon"
+#define SSH_TIMEOUT_MS        20000
+#define MAX_RC_TARGETS        64
+
+static int rc_documents_migration_complete(void) {
+	FILE *marker = fopen(RC_MIGRATION_MARKER, "rb");
+	if (!marker) return 0;
+	char version[3] = {0};
+	size_t length = fread(version, 1, sizeof version, marker);
+	int failed = ferror(marker);
+	fclose(marker);
+	return !failed && ((length == 1 && version[0] == '1') ||
+	                   (length == 2 && version[0] == '1' && version[1] == '\n'));
+}
+
+static const char *default_rc_plist_path(void) {
+	if (rc_documents_migration_complete()) {
+		return access(RC_PLIST_PATH_NEW, R_OK) == 0 ? RC_PLIST_PATH_NEW : RC_PLIST_PATH_LEGACY;
+	}
+	return access(RC_PLIST_PATH_LEGACY, R_OK) == 0 ? RC_PLIST_PATH_LEGACY : RC_PLIST_PATH_NEW;
+}
 
 typedef enum { TGT_NONE = 0, TGT_SSH, TGT_RC } target_kind_t;
 
@@ -3011,7 +3031,7 @@ static int load_rc_targets(rc_target_t *ssh, int max_ssh, int *n_ssh,
 	*n_ssh = 0;
 	*n_rc = 0;
 	const char *plist_path = getenv("MUSICREMOTE_RC_PLIST");
-	if (!plist_path || !*plist_path) plist_path = RC_PLIST_PATH;
+	if (!plist_path || !*plist_path) plist_path = default_rc_plist_path();
 
 	FILE *f = fopen(plist_path, "rb");
 	if (!f) return 0;

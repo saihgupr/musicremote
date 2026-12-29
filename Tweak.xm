@@ -172,17 +172,30 @@ static MPMusicRepeatMode MRRepeatModeFromString(NSString *text) {
     return MPMusicRepeatModeDefault;
 }
 
+static NSString *MRRemoteCompanionConfigPath(void) {
+    NSString *legacyPath = @"/var/mobile/Documents/rc_triggers.plist";
+    NSString *newPath = @"/var/mobile/Documents/RemoteCompanion/rc_triggers.plist";
+    NSString *markerPath = @"/var/mobile/Documents/RemoteCompanion/.migration-v1-complete";
+    NSString *version = [NSString stringWithContentsOfFile:markerPath encoding:NSUTF8StringEncoding error:nil];
+    BOOL migrationComplete = [version isEqualToString:@"1\n"] || [version isEqualToString:@"1"];
+    NSArray<NSString *> *paths = migrationComplete ? @[newPath, legacyPath] : @[legacyPath, newPath];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in paths) if ([fm fileExistsAtPath:path]) return path;
+    return paths.firstObject;
+}
+
 static void MRRefreshTargetsFile(void) {
     static NSDate *lastPlistMTime = nil;
+    static NSString *lastPlistPath = nil;
     static BOOL sawMissingPlist = NO;
-    NSString *plistPath = @"/var/mobile/Documents/rc_triggers.plist";
+    NSString *plistPath = MRRemoteCompanionConfigPath();
     NSString *outPath = [kMusicRemoteDirectory stringByAppendingPathComponent:@"targets.json"];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSDictionary *attrs = [fm attributesOfItemAtPath:plistPath error:nil];
     NSDate *mtime = attrs[NSFileModificationDate];
     if (mtime == nil) {
-        if (sawMissingPlist && [fm fileExistsAtPath:outPath]) return;
-    } else if (lastPlistMTime != nil && [mtime isEqualToDate:lastPlistMTime] && [fm fileExistsAtPath:outPath]) {
+        if (sawMissingPlist && [plistPath isEqualToString:lastPlistPath] && [fm fileExistsAtPath:outPath]) return;
+    } else if (lastPlistMTime != nil && [plistPath isEqualToString:lastPlistPath] && [mtime isEqualToDate:lastPlistMTime] && [fm fileExistsAtPath:outPath]) {
         return;
     }
 
@@ -229,6 +242,7 @@ static void MRRefreshTargetsFile(void) {
                 unlink(tmp.fileSystemRepresentation);
             } else {
                 lastPlistMTime = mtime;
+                lastPlistPath = plistPath;
                 sawMissingPlist = (mtime == nil);
             }
         }

@@ -425,6 +425,8 @@ static BOOL MRStartRadioStation(NSString *stationID, long long numericID, BOOL s
 - (NSDictionary *)queueSong:(NSDictionary *)args;
 - (NSDictionary *)queueByID:(NSDictionary *)args;
 - (NSDictionary *)queueByStore:(NSDictionary *)args;
+- (NSString *)showAlbumPageWithID:(NSString *)albumID country:(NSString *)country;
+- (NSDictionary *)openAlbum:(NSDictionary *)args;
 - (NSDictionary *)searchSongs:(NSDictionary *)args;
 - (NSDictionary *)libraryStats;
 - (NSDictionary *)volumeAction:(NSDictionary *)args;
@@ -634,6 +636,7 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
     if ([action isEqualToString:@"queueSong"]) return [self queueSong:args];
     if ([action isEqualToString:@"queueByID"]) return [self queueByID:args];
     if ([action isEqualToString:@"queueByStore"]) return [self queueByStore:args];
+    if ([action isEqualToString:@"openAlbum"]) return [self openAlbum:args];
     if ([action isEqualToString:@"search"]) return [self searchSongs:args];
     if ([action isEqualToString:@"library"]) return [self libraryStats];
     if ([action isEqualToString:@"volume"]) return [self volumeAction:args];
@@ -1170,9 +1173,60 @@ static void MRRequestCallback(CFNotificationCenterRef center, void *observer, CF
     // own shuffle state, so the earlier assignment is not enough on its own.
     player.shuffleMode = MPMusicShuffleModeOff;
 
+    // An album queue carries its album ID so its page can be shown right away.
+    // Doing it in this same request keeps the page tied to the queue that
+    // succeeded: there is no second round trip to time out or get lost.
+    NSString *albumID = MRStringArgument(args, @"albumID");
+    if (albumID.length > 0) {
+        [self showAlbumPageWithID:albumID country:MRStringArgument(args, @"country")];
+    }
+
     // No MRStatusDict here: on a cold/backgrounded player its property reads can
     // block for tens of seconds. The queue result is what the caller needs.
     return @{@"mode": mode, @"queued": @(ids.count)};
+}
+
+// Show an album's page in Music. A music.apple.com link only navigates the
+// app: it does not touch the queue or start playback, so a queued album can
+// be opened before its first track plays while the current song keeps going.
+- (NSString *)showAlbumPageWithID:(NSString *)albumID country:(NSString *)country {
+    if (albumID.length == 0 || strtoull(albumID.UTF8String, NULL, 10) == 0) return nil;
+    NSCharacterSet *notLetters = [[NSCharacterSet letterCharacterSet] invertedSet];
+    if (country.length != 2 || [country rangeOfCharacterFromSet:notLetters].location != NSNotFound) {
+        country = [NSLocale currentLocale].countryCode ?: @"us";
+    }
+    NSString *text = [NSString stringWithFormat:@"https://music.apple.com/%@/album/%@",
+                      country.lowercaseString, albumID];
+    NSURL *url = [NSURL URLWithString:text];
+    if (url == nil) return nil;
+    [self trace:@"openAlbum %@", text];
+    // UIKit calls belong on the main thread, and the request arrived on the
+    // work queue. Hand the open over and answer right away: nothing waits on
+    // the page showing.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIApplication *application = [UIApplication sharedApplication];
+        if ([application respondsToSelector:@selector(openURL:options:completionHandler:)]) {
+            [application openURL:url options:@{} completionHandler:^(BOOL success) {
+                if (!success) [self trace:@"openAlbum not handled %@", text];
+            }];
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [application openURL:url];
+#pragma clang diagnostic pop
+        }
+    });
+    return text;
+}
+
+- (NSDictionary *)openAlbum:(NSDictionary *)args {
+    NSString *albumID = MRStringArgument(args, @"id");
+    if (albumID.length == 0 || strtoull(albumID.UTF8String, NULL, 10) == 0) {
+        MRFail(@"openAlbum needs an album \"id\"");
+    }
+    NSString *text = [self showAlbumPageWithID:albumID country:MRStringArgument(args, @"country")];
+    if (text == nil) MRFail(@"openAlbum could not build a url for album %@", albumID);
+    return @{@"opened": @YES, @"url": text};
 }
 
 // Queue by persistent ID. The player resolves the track list itself, so this

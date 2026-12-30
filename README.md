@@ -159,6 +159,11 @@ at the end of the queue.
 `--append` puts the album at the end instead, and `--from-start` replaces the
 queue and starts at track 1.
 
+Queueing an album without starting it (`queue album`, or an album command with
+`--append` or `--next`) also opens that album's page in Music. The page is a
+deep link, so it only navigates the app: playback and the queue stay as they
+are, and the album page is open before its first track starts.
+
 An album is resolved through Apple's public iTunes lookup, not just the local
 library, so an album with only a few songs added still plays end to end. That
 needs network; without it the library's own tracks are used.

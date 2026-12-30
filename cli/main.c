@@ -515,6 +515,17 @@ static const char *catalog_country(void) {
 	return cc;
 }
 
+/* Lowercase storefront for music.apple.com URLs. */
+static const char *catalog_country_lower(void) {
+	static char lower[3];
+	if (lower[0]) return lower;
+	const char *cc = catalog_country();
+	lower[0] = (char)tolower((unsigned char)cc[0]);
+	lower[1] = cc[0] ? (char)tolower((unsigned char)cc[1]) : '\0';
+	lower[2] = '\0';
+	return lower;
+}
+
 /* Fetches a catalogue URL through a small on-disk cache. A hit is kept 24 h,
  * an empty answer 1 h so a miss is not requested again at once. When the
  * network fails (or rate-limits with 403/429, which curl -f reports as an
@@ -645,8 +656,12 @@ static int catalog_collection_tracks(long long collection, long long *ids, int m
 }
 
 /* Album tracks in play order for the album that contains anchor, or 0 when the
- * lookup fails or the store does not know it. */
-static int catalog_album_ids(long long anchor, long long *ids, int max) {
+ * lookup fails or the store does not know it. The collection ID is handed back
+ * even when the running order cannot be fetched, so the album page can still
+ * be opened. */
+static int catalog_album_ids(long long anchor, long long *ids, int max,
+                             long long *out_collection) {
+	if (out_collection) *out_collection = 0;
 	if (anchor == 0 || max <= 0) return 0;
 	char *url = catalog_lookup_url(anchor, "song", 5);
 	char *body = catalog_get(url, CATALOG_TIMEOUT);
@@ -655,6 +670,7 @@ static int catalog_album_ids(long long anchor, long long *ids, int max) {
 	long long collection = catalog_collection_id(body);
 	free(body);
 	if (collection == 0) return 0;
+	if (out_collection) *out_collection = collection;
 	return catalog_collection_tracks(collection, ids, max);
 }
 
@@ -2074,9 +2090,11 @@ static int store_ids(sqlite3 *h, const char *sql, sqlite3_int64 pid,
 }
 
 /* {"ids":["1099438666",...],"start":"1099438683","mode":"replace"}; the start
- * key is omitted when start is NULL. Caller frees. */
+ * key is omitted when start is NULL. A non-zero album_collection adds
+ * "albumID" and "country" so the tweak opens that album's page too. Caller
+ * frees. */
 static char *store_args(const long long *ids, int n, const char *mode,
-                        const long long *start) {
+                        const long long *start, long long album_collection) {
 	dbuf d = {0};
 	dbuf_add(&d, "{\"ids\":[");
 	for (int i = 0; i < n; i++) {
@@ -2092,6 +2110,10 @@ static char *store_args(const long long *ids, int n, const char *mode,
 	}
 	dbuf_add(&d, "\"mode\":\"");
 	dbuf_add(&d, mode);
+	if (album_collection > 0) {
+		dbuf_addf(&d, "\",\"albumID\":\"%lld\",\"country\":\"%s",
+		          album_collection, catalog_country_lower());
+	}
 	dbuf_add(&d, "\"}");
 	return d.buf;
 }
@@ -2644,9 +2666,10 @@ static int cmd_current(int ac, char **av, int as_json) {
 	/* queue album asks the catalogue for the album's full running order, so a
 	 * partly added album still plays end to end. The library list stays as the
 	 * fallback when the lookup fails or the store has a different edition. */
+	long long album_collection = 0;
 	if (is_album && playing_store != 0) {
 		long long full[MAX_STORE_IDS];
-		int full_n = catalog_album_ids(playing_store, full, MAX_STORE_IDS);
+		int full_n = catalog_album_ids(playing_store, full, MAX_STORE_IDS, &album_collection);
 		if (full_n > 0 && (n == 0 || index_of_id(full, full_n, playing_store) >= 0)) {
 			memcpy(ids, full, sizeof(long long) * (size_t)full_n);
 			n = full_n;
@@ -2703,7 +2726,8 @@ static int cmd_current(int ac, char **av, int as_json) {
 		}
 	}
 
-	char *qargs = store_args(send_ids, send_n, mode, start);
+	char *qargs = store_args(send_ids, send_n, mode, start,
+	                         is_album && strcmp(mode, "replace") != 0 ? album_collection : 0);
 	request_t qreq = { "queueByStore", qargs };
 	char *qdata = NULL;
 	rc = exec_request(&qreq, as_json, &qdata);
@@ -4929,7 +4953,7 @@ static int sample_library_pool(track_pool_t *pool, int limit, long long *out_ids
 static int send_store_queue(const long long *ids, int n, const char *mode,
                             const char *matched, const char *kind,
                             const char *source, const char *detail,
-                            int as_json) {
+                            long long album_collection, int as_json) {
 	long long send_ids[MAX_STORE_IDS];
 	int send_n = n > MAX_STORE_IDS ? MAX_STORE_IDS : n;
 	memcpy(send_ids, ids, (size_t)send_n * sizeof(long long));
@@ -4979,7 +5003,9 @@ static int send_store_queue(const long long *ids, int n, const char *mode,
 		}
 	}
 
-	char *qargs = store_args(send_ids, send_n, mode, NULL);
+	char *qargs = store_args(send_ids, send_n, mode, NULL,
+	                         (!strcmp(mode, "next") || !strcmp(mode, "append"))
+	                             ? album_collection : 0);
 	request_t req = { "queueByStore", qargs };
 	char *qdata = NULL;
 	int rc = exec_request(&req, as_json, &qdata);
@@ -5125,7 +5151,7 @@ static int run_genre_queue(sqlite3 *h, const char *query, const char *source,
 
 	const char *label = cat_name[0] ? cat_name : (lib_name[0] ? lib_name : query);
 	int rc = send_store_queue(final_ids, final_n, mode, label, "genre",
-	                          used_source, detail, as_json);
+	                          used_source, detail, 0, as_json);
 	if (rc == 0) {
 		recent_add_ids(&recent, final_ids, final_n);
 		for (int i = 0; i < n_feeds; i++)
@@ -5184,6 +5210,7 @@ static const char *effective_genre_source(const char *explicit_source) {
 static int subject_queue(sqlite3 *h, subject_t *s, const char *mode, int limit,
                          int shuffle, int as_json) {
 	long long ids[MAX_STORE_IDS];
+	long long album_collection = 0;
 	int n = 0;
 	int do_shuffle = shuffle;
 
@@ -5197,6 +5224,7 @@ static int subject_queue(sqlite3 *h, subject_t *s, const char *mode, int limit,
 			if (cap > MAX_STORE_IDS) cap = MAX_STORE_IDS;
 			if (n > cap) n = cap;
 		}
+		if (s->kind == SUB_ALBUM) album_collection = s->store_id;
 		close_db(h);
 	} else {
 		const char *store_sql = s->kind == SUB_ALBUM ? SQL_STORE_ALBUM
@@ -5212,7 +5240,7 @@ static int subject_queue(sqlite3 *h, subject_t *s, const char *mode, int limit,
 		 * tracks that were never added to the library play too. */
 		if (s->kind == SUB_ALBUM && n > 0) {
 			long long full[MAX_STORE_IDS];
-			int full_n = catalog_album_ids(ids[0], full, MAX_STORE_IDS);
+			int full_n = catalog_album_ids(ids[0], full, MAX_STORE_IDS, &album_collection);
 			if (full_n > 0) {
 				memcpy(ids, full, sizeof(long long) * (size_t)full_n);
 				n = full_n;
@@ -5230,7 +5258,7 @@ static int subject_queue(sqlite3 *h, subject_t *s, const char *mode, int limit,
 		const char *detail = do_shuffle ? "shuffled" : "";
 		if (s->catalog && do_shuffle) detail = "Apple Music, shuffled";
 		return send_store_queue(ids, n, mode, s->title[0] ? s->title : "", kind, source,
-		                        detail, as_json);
+		                        detail, album_collection, as_json);
 	}
 	if (s->catalog) local_fail("no playable tracks in \"%s\" on Apple Music", s->title);
 	fprintf(stderr, "note: no stream ids for this %s, using library path\n", kind);
@@ -5424,7 +5452,7 @@ int main(int argc, char **argv) {
 			close_db(h);
 			if (n == 0) local_fail("no playable tracks in playlist \"%s\"", pl_title[0] ? pl_title : query);
 			return send_store_queue(ids, n, mode, pl_title[0] ? pl_title : query,
-			                        "playlist", do_shuffle ? "shuffled" : "", "", as_json);
+			                        "playlist", do_shuffle ? "shuffled" : "", "", 0, as_json);
 		}
 
 		/* Resolve the name to a subject: the library first, Apple Music when

@@ -37,11 +37,12 @@ CLI can ignore a stale response from an earlier call.
 | `handoff` | `ids`/`pids`/`stationID`, `start`, `elapsed`, `play`, `shuffle`, `repeat` | apply transferred queue or radio station and player state |
 | `play` / `pause` / `toggle` | none | |
 | `next` / `prev` | none | |
-| `queueByStore` | `ids`, `mode` | **preferred.** Apple Music catalog IDs, in play order, decimals as strings |
+| `queueByStore` | `ids`, `mode`, optional `albumID`/`country` | **preferred.** Apple Music catalog IDs, in play order, decimals as strings; `albumID` also shows that album's page |
 | `queueByID` | `property`, `id`, `mode` | fallback when a track has no catalog ID; unreliable, see below |
 | `queueAlbum` | `query`, `mode` | compatibility only |
 | `queueArtist` | `query`, `mode` | compatibility only |
 | `queueSong` | `query`, `artist`, `mode` | compatibility only |
+| `openAlbum` | `id`, `country` | show an album's page in Music without touching playback |
 | `search` | `query`, `limit` | tweak-side, sees only downloaded items |
 | `library` | none | tweak-side counts, sees only downloaded items |
 | `volume` | `value` | 0.0-1.0 |
@@ -51,6 +52,12 @@ CLI can ignore a stale response from an earlier call.
 `mode`: `replace` (default, queues and starts playing), `append` (queues
 without changing playback), `next` (inserts directly after the now playing
 item, so it starts when the current track ends).
+
+Queueing an album in `next` or `append` mode passes its collection ID as
+`albumID` to `queueByStore`, so Music shows the album's page before its first
+track plays. The tweak opens `https://music.apple.com/<country>/album/<id>`,
+which navigates the app only: it does not change the queue or start playback.
+The standalone `openAlbum` action does the same.
 
 ### Why store IDs
 
